@@ -221,11 +221,11 @@ function resumeLive(){busyCount=Math.max(0,busyCount-1);if(busyCount===0&&!liveT
 function showBusy(msg){$('#busy-msg').textContent=msg||'Saving...';$('#busy').style.display='flex';}
 function hideBusy(){$('#busy').style.display='none';}
 const SRC={SENSORS:0,TIME:1,OSC:2,DMX:3};
-const TYPES={ANALOG:0,BUTTON:1,TOGGLE:2,DIGITAL:3,ENCODER:4,DBL:5,TRP:6,LONG:7,GPIO:8,HCSR04:9};
+const TYPES={ANALOG:0,BUTTON:1,TOGGLE:2,DIGITAL:3,ENCODER:4,DBL:5,TRP:6,LONG:7,GPIO:8,HCSR04:9,PIR:10};
 const TARGETS={OSC:0,REBOOT:1,RESET_CD:2,UDP:3,GPIO:4,HTTP:5,MQTT:6,DMX:7,DMX_PRESET:8,SET_VAR:9};
 const srcNames=['Sensors','Time','OSC Input','DMX In'];
 const dmxInModes=['Level (follow channel)','Threshold (button)','Range (map sub-range)'];
-const typeNames=['Analog (Pot/Slider)','Momentary','Toggle','Digital Input','Encoder','Double Click','Triple Click','Long Press','GPIO Input','Ultrasonic (HC-SR04)'];
+const typeNames=['Analog (Pot/Slider)','Momentary','Toggle','Digital Input','Encoder','Double Click','Triple Click','Long Press','GPIO Input','Ultrasonic (HC-SR04)','PIR Motion'];
 const targetNames=['OSC','Reboot Device','Reset Cooldowns','UDP','GPIO Output','HTTP Request','MQTT','DMX','DMX Preset','Set Variable'];
 const outModeNames=['Integer','Float','String'];
 const gpioModes=['High','Low','Pulse','PWM'];
@@ -786,7 +786,7 @@ function doOtaUpdate(){
     }
   };
   xhr.onload=function(){
-    if(xhr.status===200){
+    if(xhr.status===200&&!/failed/i.test(xhr.responseText||'')){
       toast('Firmware updated! Rebooting...');
       waitForDeviceThenReload('Update complete! Rebooting...',5000);
     }else{
@@ -909,6 +909,7 @@ function buildTriggerBody(idx,s){
           <option value="3"${s.type===3?' selected':''}>Digital Input</option>
           <option value="8"${s.type===8?' selected':''}>GPIO Input</option>
           <option value="9"${s.type===9?' selected':''}>Ultrasonic (HC-SR04)</option>
+          <option value="10"${s.type===10?' selected':''}>PIR Motion Sensor</option>
         </optgroup>
       </select></label>`;
     // Pin fields depend on type
@@ -926,6 +927,10 @@ function buildTriggerBody(idx,s){
         <label><span>Min (cm)</span><input type="number" data-tf="hcMinCm" value="${s.hcMinCm}" step="0.1"></label>
         <label><span>Max (cm)</span><input type="number" data-tf="hcMaxCm" value="${s.hcMaxCm}" step="0.1"></label>`;
       h+=`</div>`;
+    }else if(s.type===TYPES.PIR){
+      h+=`<label><span>Data Pin</span><input type="number" data-tf="pin" value="${s.pin}"></label>`;
+      h+=`</div>`;
+      h+=`<div style="font-size:11px;color:var(--fg3);margin:4px 0 8px">Wired for you: reads HIGH = motion, no pull-up needed. HC-SR501 needs 5V power (data is 3.3V-safe); AM312 runs on 3.3V. Allow ~60s warm-up after power-on. Use Cooldown below to limit repeat fires; enable &quot;Send Off on release&quot; on an output to also send when motion stops.</div>`;
     }else{
       h+=`<label><span>Pin</span><input type="number" data-tf="pin" value="${s.pin}"></label>`;
       h+=`</div>`;
@@ -1003,7 +1008,7 @@ function buildTriggerBody(idx,s){
   }
 
   // Cooldown
-  h+=`<div class="trow" style="margin-top:8px"><label class="toggle"><input type="checkbox" data-tf="cooldownEnabled" ${s.cooldownEnabled?'checked':''}><span class="slider"></span></label><span>Cooldown</span></div>`;
+  h+=`<div class="trow" style="margin-top:8px"><label class="toggle"><input type="checkbox" data-tf="cooldownEnabled" ${s.cooldownEnabled?'checked':''} onchange="onCooldownToggle(${idx},this.checked)"><span class="slider"></span></label><span>Cooldown</span></div>`;
   if(s.cooldownEnabled){
     h+=`<div class="fg"><label><span>Cooldown (ms)</span><input type="number" data-tf="cooldownMs" value="${s.cooldownMs||5000}"></label></div>`;
   }
@@ -1055,7 +1060,7 @@ function buildTriggerBody(idx,s){
 function buildOutputCard(idx,oi,o,s){
   // A DMX-In trigger behaves like a fader in level/range mode and like a
   // button in threshold mode; sensor types classify by type as before
-  const isButton=s.source===SRC.SENSORS&&[TYPES.BUTTON,TYPES.TOGGLE,TYPES.DBL,TYPES.TRP,TYPES.LONG].includes(s.type);
+  const isButton=s.source===SRC.SENSORS&&[TYPES.BUTTON,TYPES.TOGGLE,TYPES.DBL,TYPES.TRP,TYPES.LONG,TYPES.PIR,TYPES.GPIO,TYPES.DIGITAL].includes(s.type);
   const isAnalog=(s.source===SRC.SENSORS&&[TYPES.ANALOG,TYPES.ENCODER,TYPES.HCSR04].includes(s.type))||(s.source===SRC.DMX&&s.dmxInMode!==1);
   let h=`<div class="out-card" data-oi="${oi}">
     <div class="out-header">
@@ -1158,7 +1163,9 @@ function buildOutputCard(idx,oi,o,s){
       <label class="full" style="align-self:end"><a href="/dmx_presets" target="_blank" style="color:var(--acc);font-size:12px">${presets.length===0?'No presets saved yet — open the DMX Preset Editor':'Open DMX Preset Editor'} &#8599;</a></label>`;
   }else if(o.target===TARGETS.SET_VAR){
     h+=`<label><span>Variable Name</span><input type="text" data-of="setVarName" value="${esc(o.setVarName||'')}" placeholder="e.g. armed"></label>
-      <label><span>Value</span><input type="number" data-of="setVarValue" value="${o.setVarValue||0}" step="any"></label>`;
+      <label><span>On Value</span><input type="number" data-of="setVarValue" value="${o.setVarValue||0}" step="any"></label>
+      <label><span>Off Value (on release)</span><input type="number" data-of="setVarOffValue" value="${o.setVarOffValue||0}" step="any"></label>`;
+    h+=`</div><div class="trow"><label class="toggle"><input type="checkbox" data-of="sendMinOnRelease" ${o.sendMinOnRelease?'checked':''}><span class="slider"></span></label><span>Set Off Value on release</span></div><div class="fg">`;
   }
   // Reboot and Reset Cooldowns have no extra fields
 
@@ -1189,6 +1196,10 @@ function onSourceChange(idx,sel){
 function onTypeChange(idx,sel){
   const s=getTriggerData(idx);
   s.type=parseInt(sel.value);
+  if(s.type===TYPES.PIR){
+    s.activeHigh=true;s.pullup=false;
+    (s.outputs||[]).forEach(o=>{o.sendMinOnRelease=true;});
+  }
   // Default sendMinOnRelease based on type
   if(s.type===TYPES.TOGGLE||s.type===TYPES.ANALOG||s.type===TYPES.ENCODER||s.type===TYPES.HCSR04){
     (s.outputs||[]).forEach(o=>{o.sendMinOnRelease=true;});
@@ -1213,6 +1224,11 @@ function onTimeTypeChange(idx,sel){
 function onTargetChange(idx,sel){
   // Re-collect and refresh
   const s=getTriggerData(idx);
+  refreshTriggerBody(idx,s);
+}
+function onCooldownToggle(idx,checked){
+  const s=getTriggerData(idx);
+  s.cooldownEnabled=checked;
   refreshTriggerBody(idx,s);
 }
 function onConditionToggle(idx,checked){
@@ -1456,9 +1472,11 @@ function removeOutput(idx,oi){
 /* ===== LIVE POLLING ===== */
 function fmtLiveVal(t){
   // Prefer the most meaningful reading per trigger source/type; -1 = never fired
+  if(t.raw!=null&&t.type===TYPES.PIR)return t.raw?'MOTION':'idle';
   if(t.source===SRC.DMX)return(t.lastInt!=null&&t.lastInt>=0)?String(t.lastInt):'';
   if(t.source===SRC.SENSORS&&t.toggleState!=null&&t.type===TYPES.TOGGLE)return t.toggleState?'ON':'OFF';
   if(t.source===SRC.SENSORS&&t.lastFloat!=null&&[TYPES.ANALOG,TYPES.ENCODER,TYPES.HCSR04].includes(t.type))return String(t.lastFloat);
+  if(t.raw!=null)return t.raw?'HIGH':'low';
   if(t.lastBool!=null&&t.lastBool>=0)return t.lastBool?'ON':'OFF';
   if(t.lastInt!=null&&t.lastInt>=0)return String(t.lastInt);
   return'';

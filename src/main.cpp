@@ -44,7 +44,7 @@ const IPAddress DEFAULT_DNS2(8, 8, 8, 8);
 const char* DEFAULT_WIFI_SSID = "";
 const char* DEFAULT_WIFI_PASS = "";
 const char* DEFAULT_USERNAME = "admin";
-const char* FIRMWARE_VERSION = "0.15.1";
+const char* FIRMWARE_VERSION = "0.17.3";
 const char* DEFAULT_NTP_SERVER = "pool.ntp.org";
 const uint8_t DEFAULT_TIME_MODE = 0; // 0 = NTP, 1 = Manual
 const char* DEFAULT_TIMEZONE = "PST8PDT,M3.2.0/2,M11.1.0/2";
@@ -87,7 +87,8 @@ enum SensorType {
   SENSOR_BUTTON_TRIPLE = 6,
   SENSOR_BUTTON_LONG = 7,
   SENSOR_GPIO = 8,
-  SENSOR_HCSR04 = 9
+  SENSOR_HCSR04 = 9,
+  SENSOR_PIR = 10
 };
 
 enum SensorSource {
@@ -306,6 +307,7 @@ struct SensorConfig {
     String buttonOffString;
     String setVarName;
     float setVarValue;
+    float setVarOffValue;
   } outputs[MAX_OUTPUTS_PER_TRIGGER];
   TimeTriggerType timeType;
   uint16_t timeYear;
@@ -376,6 +378,10 @@ float lastFloat[MAX_TRIGGERS][MAX_OUTPUTS_PER_TRIGGER]; // last sent float value
 int8_t lastBool[MAX_TRIGGERS][MAX_OUTPUTS_PER_TRIGGER]; // last sent on/off state per output
 int16_t dmxInLastValue[MAX_TRIGGERS];  // DMX-In: last raw value acted on, -1 = none yet
 int8_t dmxInGateState[MAX_TRIGGERS];   // DMX-In threshold: -1 unknown, 0 below, 1 above
+int8_t pirRawLast[MAX_TRIGGERS];       // PIR debounce: last raw sample
+uint32_t pirRawChangeMs[MAX_TRIGGERS]; // PIR debounce: when the raw sample last flipped
+int8_t pirStable[MAX_TRIGGERS];        // PIR debounce: accepted stable state, -1 unknown
+uint32_t lastIntervalFireMs[MAX_TRIGGERS]; // interval time triggers, millis-based (0 = not fired yet)
 int8_t lastLevel[MAX_TRIGGERS]; // last raw level per sensor
 bool toggleState[MAX_TRIGGERS]; // toggle state per sensor
 int8_t lastEncA[MAX_TRIGGERS];
@@ -405,6 +411,7 @@ struct PendingOutput {
   uint8_t sensorIndex;
   uint8_t outputIndex;
   float norm;
+  String addr;
 };
 const int MAX_PENDING_OUTPUTS = 20;
 PendingOutput pendingOutputs[MAX_PENDING_OUTPUTS];
@@ -709,6 +716,9 @@ static float readHcSr04Normalized(int index, const SensorConfig& sensor) {
 
 static bool readDigitalActive(const SensorConfig& sensor) {
   int value = digitalRead(sensor.pin);
+  // PIR modules drive their output HIGH on motion; polarity is fixed so the
+  // type works regardless of the Active-High/pull-up settings
+  if (sensor.type == SENSOR_PIR) return value == HIGH;
   bool isOn = sensor.activeHigh ? (value == HIGH) : (value == LOW);
   return isOn;
 }
@@ -1096,6 +1106,7 @@ static String exportConfigJson() {
       oo["buttonOffString"] = out.buttonOffString;
       oo["setVarName"] = out.setVarName;
       oo["setVarValue"] = out.setVarValue;
+      oo["setVarOffValue"] = out.setVarOffValue;
     }
     so["timeType"] = static_cast<int>(s.timeType);
     so["timeYear"] = s.timeYear;
@@ -1341,6 +1352,7 @@ static bool applyConfigFromJson(const JsonObject& cfg, String& err) {
           if (oo.containsKey("buttonOffString")) out.buttonOffString = String(oo["buttonOffString"].as<const char*>());
           if (oo.containsKey("setVarName")) out.setVarName = String(oo["setVarName"].as<const char*>());
           if (oo.containsKey("setVarValue")) out.setVarValue = oo["setVarValue"];
+          if (oo.containsKey("setVarOffValue")) out.setVarOffValue = oo["setVarOffValue"];
           if ((out.target == OUT_TARGET_DMX || out.target == OUT_TARGET_DMX_PRESET) && out.outMode == OUT_STRING) out.outMode = OUT_INT;
           s.outputs[oidx] = out;
         }
@@ -1456,7 +1468,7 @@ static int defaultSensorPin(int index) {
 }
 
 static SensorType sanitizeSensorType(int value) {
-  if (value < SENSOR_ANALOG || value > SENSOR_HCSR04) return SENSOR_ANALOG;
+  if (value < SENSOR_ANALOG || value > SENSOR_PIR) return SENSOR_ANALOG;
   if (value == SENSOR_DIGITAL) return SENSOR_BUTTON;
   return static_cast<SensorType>(value);
 }
@@ -1699,6 +1711,7 @@ static SensorConfig defaultSensorConfig(int index) {
     s.outputs[o].buttonOffString = DEFAULT_OFF_STRING;
     s.outputs[o].setVarName = "";
     s.outputs[o].setVarValue = 0.0f;
+    s.outputs[o].setVarOffValue = 0.0f;
   }
   s.timeType = TIME_DAILY;
   s.timeYear = 2025;
@@ -1816,13 +1829,6 @@ static bool parseTimeHMS(const String& timeStr, uint8_t& h, uint8_t& m, uint8_t&
 }
 
 static bool handleTimeTrigger(int index, SensorConfig& s) {
-  time_t now = time(nullptr);
-  if (now < 100000) return true;
-  struct tm tmLocal;
-  localtime_r(&now, &tmLocal);
-  uint32_t todayKey = static_cast<uint32_t>((tmLocal.tm_year + 1900) * 10000 +
-                                            (tmLocal.tm_mon + 1) * 100 +
-                                            tmLocal.tm_mday);
   auto fire = [&]() {
     if (!checkCondition(s)) return;
     addLog(String("Time trigger: ") + s.name);
@@ -1831,6 +1837,28 @@ static bool handleTimeTrigger(int index, SensorConfig& s) {
       queueOrSendOutput(s, out, out.oscAddress, 1.0f);
     }
   };
+
+  // Interval runs off millis() — it must not depend on NTP/wall-clock time,
+  // which never syncs on show networks without internet access.
+  if (s.timeType == TIME_INTERVAL) {
+    if (s.intervalSeconds > 0) {
+      uint32_t nowMs = millis();
+      uint32_t intervalMs = s.intervalSeconds * 1000UL;
+      if (lastIntervalFireMs[index] == 0 || nowMs - lastIntervalFireMs[index] >= intervalMs) {
+        fire();
+        lastIntervalFireMs[index] = (nowMs == 0) ? 1 : nowMs;
+      }
+    }
+    return true;
+  }
+
+  time_t now = time(nullptr);
+  if (now < 100000) return true;
+  struct tm tmLocal;
+  localtime_r(&now, &tmLocal);
+  uint32_t todayKey = static_cast<uint32_t>((tmLocal.tm_year + 1900) * 10000 +
+                                            (tmLocal.tm_mon + 1) * 100 +
+                                            tmLocal.tm_mday);
   if (s.timeType == TIME_ONCE) {
     struct tm tmTarget = {};
     tmTarget.tm_year = s.timeYear - 1900;
@@ -1862,13 +1890,6 @@ static bool handleTimeTrigger(int index, SensorConfig& s) {
       fire();
       lastTimeFireDay[index] = todayKey;
     }
-  } else if (s.timeType == TIME_INTERVAL) {
-    if (s.intervalSeconds > 0) {
-      if (lastTimeFireEpoch[index] == 0 || now - lastTimeFireEpoch[index] >= static_cast<time_t>(s.intervalSeconds)) {
-        fire();
-        lastTimeFireEpoch[index] = now;
-      }
-    }
   }
   return true;
 }
@@ -1886,6 +1907,10 @@ static void resetRuntimeState(bool keepOutputState = false) {
     lastLevel[i] = -1;
     dmxInLastValue[i] = -1;
     dmxInGateState[i] = -1;
+    pirRawLast[i] = -1;
+    pirRawChangeMs[i] = 0;
+    pirStable[i] = -1;
+    lastIntervalFireMs[i] = 0;
     toggleState[i] = false;
     lastEncA[i] = -1;
     lastEncB[i] = -1;
@@ -2011,6 +2036,7 @@ static void clearSensorKeys(int index) {
     removeIfExists(outputKey(index, o, "dly"));
     removeIfExists(outputKey(index, o, "svn"));
     removeIfExists(outputKey(index, o, "svv"));
+    removeIfExists(outputKey(index, o, "svo"));
     removeIfExists(outputKey(index, o, "dev"));
     removeIfExists(outputKey(index, o, "addr"));
     removeIfExists(outputKey(index, o, "baddr"));
@@ -2089,6 +2115,11 @@ static void applySensorPinModes() {
     } else if (sensor.type == SENSOR_HCSR04) {
       pinMode(sensor.hcTrigPin, OUTPUT);
       pinMode(sensor.hcEchoPin, INPUT);
+    } else if (sensor.type == SENSOR_PIR) {
+      // Pull-down so a disconnected sensor reads clean idle instead of a
+      // floating pin firing cues from noise. PIR outputs drive HIGH actively,
+      // so the weak pull-down doesn't affect real detections.
+      pinMode(sensor.pin, INPUT_PULLDOWN);
     } else if (sensor.type != SENSOR_ANALOG) {
       pinMode(sensor.pin, sensor.pullup ? INPUT_PULLUP : INPUT);
     }
@@ -2561,6 +2592,7 @@ static void loadConfig() {
         if (hasOutputCount) {
           s.outputs[o].setVarName = prefs.getString(outputKey(i, o, "svn").c_str(), s.outputs[o].setVarName);
           s.outputs[o].setVarValue = prefs.getFloat(outputKey(i, o, "svv").c_str(), s.outputs[o].setVarValue);
+          s.outputs[o].setVarOffValue = prefs.getFloat(outputKey(i, o, "svo").c_str(), s.outputs[o].setVarOffValue);
         }
       }
       if (s.outputs[o].oscAddress.length() == 0) s.outputs[o].oscAddress = defaultOscAddress(i);
@@ -2769,7 +2801,7 @@ static void saveConfig() {
         prefs.putBool(sensorKey(i, "ah").c_str(), s.activeHigh);
         prefs.putBool(sensorKey(i, "pu").c_str(), s.pullup);
       }
-      if (s.type == SENSOR_BUTTON || s.type == SENSOR_BUTTON_DOUBLE || s.type == SENSOR_BUTTON_TRIPLE || s.type == SENSOR_BUTTON_LONG) {
+      if (s.type == SENSOR_BUTTON || s.type == SENSOR_BUTTON_DOUBLE || s.type == SENSOR_BUTTON_TRIPLE || s.type == SENSOR_BUTTON_LONG || s.type == SENSOR_PIR) {
         prefs.putBool(sensorKey(i, "cd_en").c_str(), s.cooldownEnabled);
         prefs.putUInt(sensorKey(i, "cd_ms").c_str(), s.cooldownMs);
       }
@@ -2878,6 +2910,8 @@ static void saveConfig() {
       if (out.target == OUT_TARGET_SET_VAR) {
         prefs.putString(outputKey(i, o, "svn").c_str(), out.setVarName);
         prefs.putFloat(outputKey(i, o, "svv").c_str(), out.setVarValue);
+        prefs.putFloat(outputKey(i, o, "svo").c_str(), out.setVarOffValue);
+        prefs.putBool(outputKey(i, o, "smin").c_str(), out.sendMinOnRelease);
       }
     }
   }
@@ -4306,8 +4340,9 @@ static int findUnusedOscDevice() {
 static void sendOutputNow(const SensorConfig& sensor, const SensorConfig::OutputConfig& out, const String& addr, float norm) {
   if (out.target == OUT_TARGET_SET_VAR) {
     if (out.setVarName.length() > 0) {
-      setGlobalVar(out.setVarName, out.setVarValue);
-      addLog(String("Set var ") + out.setVarName + " = " + String(out.setVarValue));
+      float v = (norm >= 0.5f) ? out.setVarValue : out.setVarOffValue;
+      setGlobalVar(out.setVarName, v);
+      addLog(String("Set var ") + out.setVarName + " = " + String(v));
     }
     return;
   }
@@ -4399,6 +4434,7 @@ static void queueOrSendOutput(const SensorConfig& sensor, const SensorConfig::Ou
       pendingOutputs[i].sensorIndex = static_cast<uint8_t>(sIdx);
       pendingOutputs[i].outputIndex = static_cast<uint8_t>(oIdx);
       pendingOutputs[i].norm = norm;
+      pendingOutputs[i].addr = addr;
       addLog(String("Delayed ") + String(out.delayMs) + "ms: " + addr);
       return;
     }
@@ -4414,7 +4450,9 @@ static void tickPendingOutputs() {
       pendingOutputs[i].active = false;
       const SensorConfig& s = config.sensors[pendingOutputs[i].sensorIndex];
       const SensorConfig::OutputConfig& out = s.outputs[pendingOutputs[i].outputIndex];
-      sendOutputNow(s, out, out.oscAddress, pendingOutputs[i].norm);
+      const String& addr = pendingOutputs[i].addr.length() > 0 ? pendingOutputs[i].addr : out.oscAddress;
+      sendOutputNow(s, out, addr, pendingOutputs[i].norm);
+      pendingOutputs[i].addr = "";
     }
   }
 }
@@ -6416,6 +6454,13 @@ static void handleLogsPage() {
   html += "<div class='card'><h2>Serial Log <span style='font-size:13px;font-weight:400;color:#888;'>&mdash; firmware v";
   html += FIRMWARE_VERSION;
   html += "</span></h2>";
+  prefs.begin("osc", true);
+  String lastOta = prefs.getString("ota_res", "");
+  prefs.end();
+  if (lastOta.length() > 0) {
+    // Survives reboot — a "started" with no completion means the device reset mid-upload
+    html += "<p style='font-size:12px;color:#888;'>Last OTA event: " + htmlEscape(lastOta) + "</p>";
+  }
   html += "<p><a href='/'>Back to settings</a></p>";
   html += "<pre id='logbox'>Loading...</pre></div>";
   html += "<script>";
@@ -6476,8 +6521,9 @@ static void handleUpdateFinished() {
   if (ok) {
     server.send(200, "text/html", "<html><body>OK</body></html>");
   } else {
+    // Must be a non-200 so the web UI reports failure instead of "complete"
     String msg = String("Update failed. ") + Update.errorString();
-    server.send(200, "text/plain", msg);
+    server.send(500, "text/plain", msg);
   }
   addLog(ok ? "Firmware update OK. Rebooting." : "Firmware update failed.");
   delay(200);
@@ -6492,18 +6538,31 @@ static void handleUpdateFinished() {
 // handleUpdateFinished ever gets to reject it.
 static bool otaAuthorized = false;
 
+// The RAM log is wiped by reboot, which is exactly when OTA evidence matters.
+// Persist each OTA milestone to NVS; /logs shows the last one. A stored
+// "started" with no completion afterward means the device reset mid-upload.
+static void recordOtaResult(const String& msg) {
+  addLog(msg);
+  Serial.println(msg);
+  prefs.begin("osc", false);
+  prefs.putString("ota_res", msg + " [running v" + FIRMWARE_VERSION + "]");
+  prefs.end();
+}
+
 static void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
-    otaAuthorized = checkSameOrigin() &&
-                    (!isPasswordRequired() ||
-                     server.authenticate(config.username.c_str(), config.password.c_str()));
+    bool originOk = checkSameOrigin();
+    bool authOk = !isPasswordRequired() ||
+                  server.authenticate(config.username.c_str(), config.password.c_str());
+    otaAuthorized = originOk && authOk;
     if (!otaAuthorized) {
-      addLog("Firmware update rejected: not authenticated.");
+      recordOtaResult(String("OTA rejected: ") + (originOk ? "bad credentials" : "cross-origin blocked") +
+                      ". Origin='" + server.header("Origin") + "' Host='" + server.hostHeader() + "'");
       return;
     }
-    Serial.println("OTA: starting, free heap: " + String(ESP.getFreeHeap()) +
-                   ", largest block: " + String(ESP.getMaxAllocHeap()));
+    recordOtaResult(String("OTA started (file: ") + upload.filename + ", client " + server.client().remoteIP().toString() +
+                    ", heap " + String(ESP.getFreeHeap()) + ", largest block " + String(ESP.getMaxAllocHeap()) + ")");
     // Free resources for OTA — device reboots after anyway
     MDNS.end();
     if (dmxInData) { free(dmxInData); dmxInData = nullptr; }
@@ -6511,29 +6570,27 @@ static void handleUpdateUpload() {
     artnetInUdp.stop();
     sacnInUdp.stop();
     mqttClient.disconnect();
-    Serial.println("OTA: freed resources, heap now: " + String(ESP.getFreeHeap()) +
-                   ", largest block: " + String(ESP.getMaxAllocHeap()));
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      addLog(String("Firmware update begin failed: ") + Update.errorString());
-      Serial.println("OTA begin failed: " + String(Update.errorString()));
-    } else {
-      addLog("Firmware update upload started.");
+      recordOtaResult(String("OTA begin failed: ") + Update.errorString());
+      otaAuthorized = false;
     }
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     if (!otaAuthorized) return;
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-      Serial.println("OTA write failed at " + String(upload.totalSize) + " bytes: " + String(Update.errorString()) +
-                     ", heap: " + String(ESP.getFreeHeap()) + ", largest block: " + String(ESP.getMaxAllocHeap()));
+      recordOtaResult(String("OTA write failed at ") + String(upload.totalSize) + " bytes: " + Update.errorString() +
+                      " (heap " + String(ESP.getFreeHeap()) + ", largest block " + String(ESP.getMaxAllocHeap()) + ")");
+      otaAuthorized = false;
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (!otaAuthorized) return;
-    Serial.println("OTA: upload done, " + String(upload.totalSize) + " bytes, heap: " + String(ESP.getFreeHeap()));
-    if (!Update.end(true)) {
-      addLog(String("Firmware update end failed: ") + Update.errorString());
+    if (Update.end(true)) {
+      recordOtaResult(String("OTA complete: ") + String(upload.totalSize) + " bytes written, rebooting");
+    } else {
+      recordOtaResult(String("OTA end failed after ") + String(upload.totalSize) + " bytes: " + Update.errorString());
     }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
-    Serial.println("OTA: aborted");
+    recordOtaResult(String("OTA aborted by client/connection at ") + String(upload.totalSize) + " bytes");
   }
 }
 
@@ -6657,6 +6714,7 @@ static void serializeTriggerTo(int i, JsonObject so) {
     oo["buttonOffString"] = out.buttonOffString;
     oo["setVarName"] = out.setVarName;
     oo["setVarValue"] = out.setVarValue;
+    oo["setVarOffValue"] = out.setVarOffValue;
   }
   so["timeType"] = static_cast<int>(s.timeType);
   so["timeYear"] = s.timeYear;
@@ -6763,6 +6821,7 @@ static void applySensorFromJson(int idx, JsonObject so) {
       if (oo.containsKey("buttonOffString")) out.buttonOffString = String(oo["buttonOffString"].as<const char*>());
       if (oo.containsKey("setVarName")) out.setVarName = String(oo["setVarName"].as<const char*>());
       if (oo.containsKey("setVarValue")) out.setVarValue = oo["setVarValue"];
+      if (oo.containsKey("setVarOffValue")) out.setVarOffValue = oo["setVarOffValue"];
       if ((out.target == OUT_TARGET_DMX || out.target == OUT_TARGET_DMX_PRESET) && out.outMode == OUT_STRING) out.outMode = OUT_INT;
     }
   }
@@ -6877,6 +6936,14 @@ static void handleApiGetLive() {
     }
     t["toggleState"] = toggleState[idx];
     t["cooldownActive"] = (s.cooldownEnabled && lastButtonTriggerMs[idx] > 0 && (millis() - lastButtonTriggerMs[idx]) < s.cooldownMs);
+    // Raw pin state for digital inputs — lets the UI show what the ESP32
+    // actually sees right now, independent of whether any event fired
+    if (s.source == SRC_SENSORS &&
+        (s.type == SENSOR_BUTTON || s.type == SENSOR_TOGGLE || s.type == SENSOR_GPIO ||
+         s.type == SENSOR_PIR || s.type == SENSOR_BUTTON_DOUBLE || s.type == SENSOR_BUTTON_TRIPLE ||
+         s.type == SENSOR_BUTTON_LONG)) {
+      t["raw"] = readDigitalActive(s);
+    }
   }
   JsonObject vars = doc.createNestedObject("vars");
   for (int i = 0; i < globalVarCount; i++) {
@@ -7036,6 +7103,44 @@ static void handleApiFireTrigger(int n) {
   apiJson(200, "{\"ok\":true}");
 }
 
+// GET /api/pin?pin=32[&mode=down|up|float] — raw diagnostic probe.
+// Samples the pin 100 times over ~200ms with the requested pull, bypassing
+// every layer of trigger logic. Electrical ground truth for wiring debugging.
+// NOTE: reconfigures the pin's mode; the normal trigger pin modes are
+// reapplied afterward.
+static void handleApiPinProbe() {
+  if (!ensureAuthenticated()) return;
+  int pin = server.hasArg("pin") ? server.arg("pin").toInt() : -1;
+  if (pin < 0 || pin > 39) { apiError(400, "pin 0-39 required"); return; }
+  String mode = server.hasArg("mode") ? server.arg("mode") : "down";
+  if (mode == "up") pinMode(pin, INPUT_PULLUP);
+  else if (mode == "float") pinMode(pin, INPUT);
+  else { mode = "down"; pinMode(pin, INPUT_PULLDOWN); }
+  const int samples = 100;
+  int highs = 0;
+  int transitions = 0;
+  int prev = -1;
+  for (int i = 0; i < samples; i++) {
+    int v = digitalRead(pin);
+    if (v == HIGH) highs++;
+    if (prev >= 0 && v != prev) transitions++;
+    prev = v;
+    delay(2);
+  }
+  applySensorPinModes();  // restore configured trigger pin modes
+  DynamicJsonDocument doc(256);
+  doc["pin"] = pin;
+  doc["pull"] = mode;
+  doc["samples"] = samples;
+  doc["high"] = highs;
+  doc["transitions"] = transitions;
+  doc["verdict"] = (highs == samples) ? "solid HIGH"
+                   : (highs == 0 ? "solid LOW" : "oscillating/noisy");
+  String out;
+  serializeJson(doc, out);
+  apiJson(200, out);
+}
+
 // Dispatch /api/trigger/N by HTTP method
 static void handleApiTriggerDispatch() {
   if (server.method() == HTTP_OPTIONS) { apiCors(); server.send(204); return; }
@@ -7061,10 +7166,14 @@ static void handleSetupSave() {
   if (server.hasArg("hostname")) config.hostname = sanitizeHostname(server.arg("hostname"));
   if (server.hasArg("wifi_ssid") && server.arg("wifi_ssid").length() > 0) config.wifiSsid = server.arg("wifi_ssid");
   if (server.hasArg("wifi_pass") && server.arg("wifi_pass").length() > 0) config.wifiPass = server.arg("wifi_pass");
-  config.useStatic = !server.hasArg("dhcp_enabled");
+  // dhcp_enabled is a select: "1" = DHCP, "0" = static. (It was previously a
+  // checkbox-style presence flag; absence still means DHCP for compatibility.)
+  if (server.hasArg("dhcp_enabled")) config.useStatic = (server.arg("dhcp_enabled") == "0");
+  else config.useStatic = false;
   if (server.hasArg("static_ip")) { IPAddress p; if (parseIpString(server.arg("static_ip"), p)) config.staticIp = p; }
   if (server.hasArg("gateway")) { IPAddress p; if (parseIpString(server.arg("gateway"), p)) config.gateway = p; }
   if (server.hasArg("subnet")) { IPAddress p; if (parseIpString(server.arg("subnet"), p)) config.subnet = p; }
+  if (server.hasArg("dns1")) { IPAddress p; if (parseIpString(server.arg("dns1"), p)) config.dns1 = p; }
   saveConfig();
   addLog("Setup saved. Rebooting...");
   server.send(200, "text/html",
@@ -7114,22 +7223,36 @@ static void serveSetupPage() {
     "<label>Connection Mode</label>"
     "<select name='net_mode' id='mode' onchange=\"document.getElementById('wifi').className=this.value==='1'?'wifi':'hidden'\">"
 #if USE_ETHERNET
-    "<option value='0'>Ethernet</option>"
+    "<option value='0'" + String(config.netMode == NET_ETHERNET ? " selected" : "") + ">Ethernet</option>"
 #endif
-    "<option value='1' selected>WiFi</option>"
+    "<option value='1'" + String(config.netMode == NET_ETHERNET ? "" : " selected") + ">WiFi</option>"
     "</select>"
-    "<div id='wifi' class='wifi'>"
+    "<div id='wifi' class='" + String(config.netMode == NET_ETHERNET ? "hidden" : "wifi") + "'>"
     "<label>WiFi Networks" + String(n > 0 ? " (" + String(n) + " found)" : "") + "</label>"
     "<div class='nets'>" + netOptions + "</div>"
     "<a href='/' class='btn btn-sec'>Rescan</a>"
     "<label>WiFi SSID</label>"
-    "<input name='wifi_ssid' id='ssid' type='text' placeholder='Enter or tap above'>"
+    "<input name='wifi_ssid' id='ssid' type='text' value='" + htmlEscape(config.wifiSsid) + "' placeholder='Enter or tap above'>"
     "<label>WiFi Password</label>"
     "<input name='wifi_pass' type='password' placeholder='Password'>"
     "</div>"
     "<label>Hostname</label>"
     "<input name='hostname' type='text' value='" + htmlEscape(config.hostname) + "'>"
-    "<input type='hidden' name='dhcp_enabled' value='1'>"
+    "<label>IP Assignment</label>"
+    "<select name='dhcp_enabled' onchange=\"document.getElementById('staticip').className=this.value==='1'?'hidden':''\">"
+    "<option value='1'" + String(config.useStatic ? "" : " selected") + ">Automatic (DHCP)</option>"
+    "<option value='0'" + String(config.useStatic ? " selected" : "") + ">Static IP</option>"
+    "</select>"
+    "<div id='staticip' class='" + String(config.useStatic ? "" : "hidden") + "'>"
+    "<label>IP Address</label>"
+    "<input name='static_ip' type='text' value='" + ipToString(config.staticIp) + "' placeholder='192.168.1.50'>"
+    "<label>Gateway</label>"
+    "<input name='gateway' type='text' value='" + ipToString(config.gateway) + "' placeholder='192.168.1.1'>"
+    "<label>Subnet Mask</label>"
+    "<input name='subnet' type='text' value='" + ipToString(config.subnet) + "' placeholder='255.255.255.0'>"
+    "<label>DNS (optional)</label>"
+    "<input name='dns1' type='text' value='" + ipToString(config.dns1) + "' placeholder='8.8.8.8'>"
+    "</div>"
     "<br><button type='submit'>Save & Connect</button>"
     "</form>"
     "<div class='status'>StageMod v" + String(FIRMWARE_VERSION) + " | AP: " + buildApSsid() + "</div>"
@@ -7225,6 +7348,7 @@ void setup() {
   server.on("/api/config",           HTTP_OPTIONS, []() { apiCors(); server.send(204); });
   server.on("/api/status",           HTTP_GET,     handleApiGetStatus);
   server.on("/api/live",             HTTP_GET,     handleApiGetLive);
+  server.on("/api/pin",              HTTP_GET,     handleApiPinProbe);
   server.on("/api/triggers/add",     HTTP_POST,    handleApiAddTrigger);
   server.on("/api/triggers/reorder", HTTP_POST,    handleApiReorderTriggers);
   server.on("/api/devices/add",      HTTP_POST,    handleApiAddDevice);
@@ -7502,6 +7626,22 @@ void loop() {
       norm = readHcSr04Normalized(i, s);
     } else if (!isEncoder) {
       active = readDigitalActive(s);
+      if (s.type == SENSOR_PIR) {
+        // Debounce: a state change must persist 150ms before it counts.
+        // Real PIR holds last seconds; noise on a bad line flips constantly.
+        bool raw = active;
+        uint32_t nowMs = millis();
+        if (static_cast<int8_t>(raw) != pirRawLast[i]) {
+          pirRawLast[i] = raw ? 1 : 0;
+          pirRawChangeMs[i] = nowMs;
+        }
+        if (pirStable[i] < 0) {
+          pirStable[i] = raw ? 1 : 0;
+        } else if ((raw ? 1 : 0) != pirStable[i] && nowMs - pirRawChangeMs[i] >= 150) {
+          pirStable[i] = raw ? 1 : 0;
+        }
+        active = pirStable[i] > 0;
+      }
       if (s.type == SENSOR_TOGGLE) {
         if (lastLevel[i] == -1) lastLevel[i] = active ? 1 : 0;
         if (active && lastLevel[i] == 0) {
@@ -7516,7 +7656,16 @@ void loop() {
       }
     }
 
-    if ((s.type == SENSOR_BUTTON || s.type == SENSOR_GPIO) && s.cooldownEnabled) {
+    // First scan after boot: arm edge detection without firing. A pin that is
+    // already active at power-up (onboard pull-up, PIR settling, latched
+    // switch) must not replay its cue on every boot — the dispatch below
+    // treats prevLevel -1 as "was low" and would see a rising edge.
+    if (s.type != SENSOR_ANALOG && s.type != SENSOR_HCSR04 && prevLevel == -1) {
+      if (isEncoder) lastLevel[i] = (norm >= 0.5f) ? 1 : 0;
+      continue;
+    }
+
+    if ((s.type == SENSOR_BUTTON || s.type == SENSOR_GPIO || s.type == SENSOR_PIR) && s.cooldownEnabled) {
       bool pressed = (norm >= 0.5f);
       bool rising = pressed && (prevLevel <= 0);
       if (!rising) {
@@ -7552,11 +7701,16 @@ void loop() {
         addLog(String("Button press: ") + s.name);
       } else if (s.type == SENSOR_GPIO) {
         addLog(String("GPIO input: ") + s.name);
+      } else if (s.type == SENSOR_PIR) {
+        addLog(String("Motion detected: ") + s.name);
       }
     }
 
     if (!isEncoder && s.type == SENSOR_BUTTON && prevLevel > 0 && !active) {
       addLog(String("Button release: ") + s.name);
+    }
+    if (!isEncoder && s.type == SENSOR_PIR && prevLevel > 0 && !active) {
+      addLog(String("Motion ended: ") + s.name);
     }
 
     if (!checkCondition(s)) continue;
@@ -7572,11 +7726,40 @@ void loop() {
       const String& offStr = useButtonOsc ? out.buttonOffString : out.offString;
       bool changed = false;
 
+      // Prewait: when set, every send this loop decides on is queued via
+      // queueOrSendOutput instead of emitted inline. The change-detection
+      // state updates still run so decisions are identical; only the actual
+      // emission is delayed. (Previously only Time/OSC-In/DMX-In triggers
+      // honored Prewait — sensor triggers bypassed the queue entirely.)
+      const bool deferSend = out.delayMs > 0;
+      auto deferEmit = [&](float sendNorm) { queueOrSendOutput(s, out, outAddress, sendNorm); };
+
+      if (out.target == OUT_TARGET_SET_VAR) {
+        // Set the variable when the trigger turns ON. Tracked via lastBool so
+        // analog sources (no lastLevel) can't re-fire every loop. Without this
+        // branch the dispatch fell through to the generic OSC sender and
+        // emitted a ghost message instead of setting the variable.
+        int8_t state = (norm >= 0.5f) ? 1 : 0;
+        if (lastBool[i][o] == -1 && state == 0) { lastBool[i][o] = 0; continue; }
+        if (state != lastBool[i][o]) {
+          lastBool[i][o] = state;
+          if (state == 1) {
+            if (deferSend) deferEmit(1.0f);
+            else sendOutputNow(s, out, outAddress, 1.0f);
+          } else if (out.sendMinOnRelease) {
+            if (deferSend) deferEmit(0.0f);
+            else sendOutputNow(s, out, outAddress, 0.0f);
+          }
+        }
+        continue;
+      }
+
       if (out.target == OUT_TARGET_REBOOT) {
         if (s.type == SENSOR_ANALOG || s.type == SENSOR_ENCODER) continue;
         bool pressed = (norm >= 0.5f);
         bool rising = pressed && (prevLevel <= 0);
         if (rising) {
+          if (deferSend) { deferEmit(1.0f); continue; }
           addLog("Reboot triggered by trigger.");
           delay(100);
           ESP.restart();
@@ -7589,6 +7772,7 @@ void loop() {
         bool pressed = (norm >= 0.5f);
         bool rising = pressed && (prevLevel <= 0);
         if (rising) {
+          if (deferSend) { deferEmit(1.0f); continue; }
           resetAllCooldowns();
         }
         continue;
@@ -7599,6 +7783,7 @@ void loop() {
         if (out.gpioMode == GPIO_OUT_PULSE) {
           bool rising = pressed && (prevLevel <= 0);
           if (rising) {
+            if (deferSend) { deferEmit(1.0f); continue; }
             addLog(String("GPIO ") + String(out.gpioPin) + " pulse");
             scheduleGpioPulse(out.gpioPin, out.gpioPulseMs, out.gpioInvert);
           }
@@ -7612,7 +7797,8 @@ void loop() {
               if (duty < 0) duty = 0;
               if (duty > GPIO_PWM_MAX) duty = GPIO_PWM_MAX;
               if (out.gpioInvert) duty = GPIO_PWM_MAX - duty;
-              setGpioPwmDuty(out.gpioPin, duty);
+              if (deferSend) deferEmit(1.0f);
+              else setGpioPwmDuty(out.gpioPin, duty);
               lastInt[i][o] = duty;
             }
           } else {
@@ -7623,7 +7809,8 @@ void loop() {
             if (duty > GPIO_PWM_MAX) duty = GPIO_PWM_MAX;
             if (out.gpioInvert) duty = GPIO_PWM_MAX - duty;
             if (lastInt[i][o] == -1 || duty != lastInt[i][o]) {
-              setGpioPwmDuty(out.gpioPin, duty);
+              if (deferSend) deferEmit(norm);
+              else setGpioPwmDuty(out.gpioPin, duty);
               lastInt[i][o] = duty;
             }
           }
@@ -7633,8 +7820,12 @@ void loop() {
             desired = desired ? 0 : 1;
           }
           if (lastBool[i][o] == -1 || desired != lastBool[i][o]) {
-            addLog(String("GPIO ") + String(out.gpioPin) + (desired ? " HIGH" : " LOW"));
-            setGpioLevel(out.gpioPin, desired == 1);
+            if (deferSend) {
+              deferEmit(norm);
+            } else {
+              addLog(String("GPIO ") + String(out.gpioPin) + (desired ? " HIGH" : " LOW"));
+              setGpioLevel(out.gpioPin, desired == 1);
+            }
             lastBool[i][o] = desired;
           }
         }
@@ -7647,20 +7838,23 @@ void loop() {
           if (!rising) {
             continue;
           }
-          sendHttpRequest(out, 1.0f);
+          if (deferSend) deferEmit(1.0f);
+          else sendHttpRequest(out, 1.0f);
           continue;
         }
         if (outMode == OUT_STRING) {
           int8_t state = (norm >= 0.5f) ? 1 : 0;
           if (lastBool[i][o] == -1 || state != lastBool[i][o]) {
-            sendHttpRequest(out, norm);
+            if (deferSend) deferEmit(norm);
+            else sendHttpRequest(out, norm);
             lastBool[i][o] = state;
           }
         } else if (outMode == OUT_FLOAT) {
           float outputValue = mapOutputRange(norm, outMin, outMax);
           outputValue = snapOutputRange(outputValue, outMin, outMax);
           if (isnan(lastFloat[i][o]) || fabsf(outputValue - lastFloat[i][o]) > 0.0005f) {
-            sendHttpRequest(out, norm);
+            if (deferSend) deferEmit(norm);
+            else sendHttpRequest(out, norm);
             lastFloat[i][o] = outputValue;
           }
       } else {
@@ -7675,7 +7869,8 @@ void loop() {
           }
         }
         if (intValue != lastInt[i][o] && canSend) {
-          sendHttpRequest(out, norm);
+          if (deferSend) deferEmit(norm);
+          else sendHttpRequest(out, norm);
           lastInt[i][o] = intValue;
         }
         }
@@ -7688,20 +7883,23 @@ void loop() {
           if (!rising) {
             continue;
           }
-          sendMqttOutput(out, 1.0f, &s, i, o);
+          if (deferSend) deferEmit(1.0f);
+          else sendMqttOutput(out, 1.0f, &s, i, o);
           continue;
         }
         if (outMode == OUT_STRING) {
           int8_t state = (norm >= 0.5f) ? 1 : 0;
           if (lastBool[i][o] == -1 || state != lastBool[i][o]) {
-            sendMqttOutput(out, norm, &s, i, o);
+            if (deferSend) deferEmit(norm);
+            else sendMqttOutput(out, norm, &s, i, o);
             lastBool[i][o] = state;
           }
         } else if (outMode == OUT_FLOAT) {
           float outputValue = mapOutputRange(norm, outMin, outMax);
           outputValue = snapOutputRange(outputValue, outMin, outMax);
           if (isnan(lastFloat[i][o]) || fabsf(outputValue - lastFloat[i][o]) > 0.0005f) {
-            sendMqttOutput(out, norm, &s, i, o);
+            if (deferSend) deferEmit(norm);
+            else sendMqttOutput(out, norm, &s, i, o);
             lastFloat[i][o] = outputValue;
           }
         } else {
@@ -7716,7 +7914,8 @@ void loop() {
             }
           }
           if (intValue != lastInt[i][o] && canSend) {
-            sendMqttOutput(out, norm, &s, i, o);
+            if (deferSend) deferEmit(norm);
+            else sendMqttOutput(out, norm, &s, i, o);
             lastInt[i][o] = intValue;
           }
         }
@@ -7729,7 +7928,10 @@ void loop() {
           if (!rising) {
             continue;
           }
-          if (sendDmxOutput(out, 1.0f)) {
+          if (deferSend) {
+            deferEmit(1.0f);
+            lastInt[i][o] = static_cast<int>(toDmxValue(out, 1.0f));
+          } else if (sendDmxOutput(out, 1.0f)) {
             lastInt[i][o] = static_cast<int>(toDmxValue(out, 1.0f));
           }
           continue;
@@ -7743,7 +7945,10 @@ void loop() {
           }
         }
         if (intValue != lastInt[i][o] && canSend) {
-          if (sendDmxOutput(out, norm)) {
+          if (deferSend) {
+            deferEmit(norm);
+            lastInt[i][o] = intValue;
+          } else if (sendDmxOutput(out, norm)) {
             lastInt[i][o] = intValue;
           }
         }
@@ -7755,7 +7960,8 @@ void loop() {
         if (!rising) {
           continue;
         }
-        triggerDmxPreset(out);
+        if (deferSend) deferEmit(1.0f);
+        else triggerDmxPreset(out);
         continue;
       }
 
@@ -7773,13 +7979,15 @@ void loop() {
           if (!rising) {
             continue;
           }
-          sendUdpRawTo(outIp, outPort, out.udpPayload);
+          if (deferSend) deferEmit(1.0f);
+          else sendUdpRawTo(outIp, outPort, out.udpPayload);
           lastBool[i][o] = 1;
           continue;
         }
         int8_t state = pressed ? 1 : 0;
         if (lastBool[i][o] == -1 || state != lastBool[i][o]) {
-          sendUdpRawTo(outIp, outPort, out.udpPayload);
+          if (deferSend) deferEmit(norm);
+          else sendUdpRawTo(outIp, outPort, out.udpPayload);
           lastBool[i][o] = state;
         }
         continue;
@@ -7794,19 +8002,22 @@ void loop() {
         if (outMode == OUT_STRING) {
           const char* value = onStr.c_str();
           if (value[0] != '\0') {
-            sendOscStringTo(outIp, outPort, outAddress.c_str(), value);
+            if (deferSend) deferEmit(1.0f);
+            else sendOscStringTo(outIp, outPort, outAddress.c_str(), value);
             lastBool[i][o] = 1;
           }
         } else if (outMode == OUT_FLOAT) {
           float outputValue = mapOutputRange(1.0f, outMin, outMax);
           outputValue = snapOutputRange(outputValue, outMin, outMax);
-          sendOscFloatTo(outIp, outPort, outAddress.c_str(), outputValue);
+          if (deferSend) deferEmit(1.0f);
+          else sendOscFloatTo(outIp, outPort, outAddress.c_str(), outputValue);
           lastFloat[i][o] = outputValue;
         } else {
           float outputValue = mapOutputRange(1.0f, outMin, outMax);
           outputValue = snapOutputRange(outputValue, outMin, outMax);
           int intValue = lroundf(outputValue);
-          sendOscIntTo(outIp, outPort, outAddress.c_str(), intValue);
+          if (deferSend) deferEmit(1.0f);
+          else sendOscIntTo(outIp, outPort, outAddress.c_str(), intValue);
           lastInt[i][o] = intValue;
         }
         continue;
@@ -7818,7 +8029,8 @@ void loop() {
         if (changed) {
           const char* value = (state == 1) ? onStr.c_str() : offStr.c_str();
           if (value[0] != '\0') {
-            sendOscStringTo(outIp, outPort, outAddress.c_str(), value);
+            if (deferSend) deferEmit(norm);
+            else sendOscStringTo(outIp, outPort, outAddress.c_str(), value);
             lastBool[i][o] = state;
           } else {
             changed = false;
@@ -7829,7 +8041,8 @@ void loop() {
         outputValue = snapOutputRange(outputValue, outMin, outMax);
         changed = (isnan(lastFloat[i][o]) || fabsf(outputValue - lastFloat[i][o]) > 0.0005f);
         if (changed) {
-          sendOscFloatTo(outIp, outPort, outAddress.c_str(), outputValue);
+          if (deferSend) deferEmit(norm);
+          else sendOscFloatTo(outIp, outPort, outAddress.c_str(), outputValue);
           lastFloat[i][o] = outputValue;
         }
       } else {
@@ -7845,7 +8058,8 @@ void loop() {
         }
         changed = (intValue != lastInt[i][o]) && canSend;
         if (changed) {
-          sendOscIntTo(outIp, outPort, outAddress.c_str(), intValue);
+          if (deferSend) deferEmit(norm);
+          else sendOscIntTo(outIp, outPort, outAddress.c_str(), intValue);
           lastInt[i][o] = intValue;
         }
       }
