@@ -27,6 +27,12 @@ def post_build(source, target, env):
     build_bin = str(target[0])
     if not os.path.exists(build_bin):
         return
+    # The web flasher (manifest.json, bootloader.bin, partitions.bin) is laid out
+    # for the PoE board. A WiFi-dev build has no Ethernet and a different
+    # partition table, so it must never replace the published firmware.
+    if env.get("PIOENV") != "esp32-poe":
+        print("  [post_build_copy] %s build: web-flasher left untouched" % env.get("PIOENV"))
+        return
     project_dir = env["PROJECT_DIR"]
     version = _read_version(project_dir) or "unknown"
     web_dir = os.path.join(project_dir, "web-flasher")

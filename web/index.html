@@ -61,6 +61,35 @@ button:disabled{opacity:.4;cursor:default}
 .card-header .tname{font-weight:600;font-size:14px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card-body{padding:14px;border-top:1px solid var(--bg4);display:none}
 .card-body.open{display:block}
+.card.dirty{border-left:3px solid var(--yellow)}
+.tbadge{flex:2;min-width:0;font-size:11px;color:var(--fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+.tsum{font-size:13px;color:var(--fg2);background:var(--bg3);border-left:3px solid var(--acc);border-radius:var(--radius-sm);padding:8px 12px;margin-bottom:12px}
+.out-card .out-title{font-size:13px;font-weight:600;color:var(--fg);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.out-card .out-title::first-letter{text-transform:uppercase}
+details.adv{margin-top:4px}
+details.adv summary{font-size:11px;color:var(--fg3);cursor:pointer;user-select:none;padding:4px 0}
+details.adv[open] summary{margin-bottom:8px}
+@media(max-width:600px){.tbadge{display:none}}
+.dmx-h{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--fg2);margin:18px 0 8px}
+.dmx-h:first-child{margin-top:0}
+.fxrow{display:grid;grid-template-columns:minmax(90px,1.6fr) minmax(110px,1.4fr) 70px 70px 70px auto;gap:8px;align-items:end;margin-bottom:8px}
+.fxrow label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--fg2);min-width:0}
+.fxrow input,.fxrow select{width:100%;min-width:0}
+.fxinfo{font-size:11px;color:var(--fg3);margin:-4px 0 10px}
+.fxinfo.warn{color:var(--yellow)}
+.lkrow{display:grid;grid-template-columns:auto minmax(80px,1fr) 44px minmax(90px,1.2fr) minmax(90px,1.2fr);gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--bg4)}
+.lkrow:first-of-type{border-top:none}
+.lkrow .lkname{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lkrow .lksub{font-size:11px;color:var(--fg3)}
+.lkrow input[type=color]{width:44px;height:30px;padding:2px;border:1px solid var(--bg4);background:var(--bg3);cursor:pointer}
+.lkrow input[type=range]{width:100%}
+.lkrow label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--fg2);min-width:0}
+.lkrow.off{opacity:.45}
+@media(max-width:600px){.fxrow{grid-template-columns:1fr 1fr 1fr}.lkrow{grid-template-columns:auto 1fr 44px}.lkrow label{grid-column:1/-1}}
+.thint{font-size:11px;color:var(--fg3);margin:-2px 0 8px 46px;line-height:1.4}
+.wiring{font-size:12px;color:var(--fg2,var(--fg));background:var(--bg3,var(--bg));border:1px solid var(--bg4);border-radius:6px;padding:8px 10px;margin:4px 0 10px;line-height:1.4}
+.wiring.warn{border-color:var(--yellow);color:var(--yellow)}
+.card.dirty>.card-body::before{content:'Unsaved changes \2014  press Save Trigger to keep them';display:block;color:var(--yellow);font-size:12px;font-weight:600;margin-bottom:10px}
 .card.drag-over{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc)}
 
 /* Form grid */
@@ -146,7 +175,7 @@ button:disabled{opacity:.4;cursor:default}
 [data-theme="light"] #busy>div{background:#fff;color:#1a1a1a}
 
 /* Responsive */
-@media(max-width:600px){
+@media(max-width:600px){input,select,textarea{font-size:16px!important}
   .fg{grid-template-columns:1fr}
   .fg.cols3{grid-template-columns:1fr 1fr}
   .main{padding:10px}
@@ -169,10 +198,12 @@ button:disabled{opacity:.4;cursor:default}
   <h1>StageMod</h1>
   <div class="tabs">
     <div class="tab active" onclick="switchTab('triggers')">Triggers</div>
+    <div class="tab" onclick="switchTab('dmx')">DMX</div>
     <div class="tab" onclick="switchTab('settings')">Settings</div>
   </div>
 </div>
 
+<div id="storage-banner" class="hidden" style="background:var(--red,#dc2626);color:#fff;text-align:center;padding:8px 12px;font-size:13px;font-weight:600"></div>
 <div id="ap-banner" class="hidden" style="background:var(--yellow);color:#1a1a1a;text-align:center;padding:8px 12px;font-size:13px;font-weight:600">
   Setup mode — StageMod is running its own WiFi access point and is not on your network. <a href="/setup" style="color:#1a1a1a">Configure network</a>
 </div>
@@ -184,6 +215,11 @@ button:disabled{opacity:.4;cursor:default}
     <div class="actions" style="margin-top:16px">
       <button onclick="addTrigger()">+ Add Trigger</button>
     </div>
+  </div>
+
+  <!-- DMX TAB: fixtures + looks -->
+  <div id="p-dmx" class="panel">
+    <div id="dmx-root"></div>
   </div>
 
   <!-- SETTINGS TAB -->
@@ -222,11 +258,11 @@ function showBusy(msg){$('#busy-msg').textContent=msg||'Saving...';$('#busy').st
 function hideBusy(){$('#busy').style.display='none';}
 const SRC={SENSORS:0,TIME:1,OSC:2,DMX:3};
 const TYPES={ANALOG:0,BUTTON:1,TOGGLE:2,DIGITAL:3,ENCODER:4,DBL:5,TRP:6,LONG:7,GPIO:8,HCSR04:9,PIR:10};
-const TARGETS={OSC:0,REBOOT:1,RESET_CD:2,UDP:3,GPIO:4,HTTP:5,MQTT:6,DMX:7,DMX_PRESET:8,SET_VAR:9};
+const TARGETS={OSC:0,REBOOT:1,RESET_CD:2,UDP:3,GPIO:4,HTTP:5,MQTT:6,DMX:7,DMX_PRESET:8,SET_VAR:9,DMX_LOOK:10};
 const srcNames=['Sensors','Time','OSC Input','DMX In'];
 const dmxInModes=['Level (follow channel)','Threshold (button)','Range (map sub-range)'];
 const typeNames=['Analog (Pot/Slider)','Momentary','Toggle','Digital Input','Encoder','Double Click','Triple Click','Long Press','GPIO Input','Ultrasonic (HC-SR04)','PIR Motion'];
-const targetNames=['OSC','Reboot Device','Reset Cooldowns','UDP','GPIO Output','HTTP Request','MQTT','DMX','DMX Preset','Set Variable'];
+const targetNames=['OSC','Reboot Device','Reset Cooldowns','UDP','GPIO Output','HTTP Request','MQTT','DMX','DMX Preset','Set Variable','DMX Look'];
 const outModeNames=['Integer','Float','String'];
 const gpioModes=['High','Low','Pulse','PWM'];
 const httpMethods=['GET','POST'];
@@ -243,18 +279,29 @@ function $$(s,p){return[...(p||document).querySelectorAll(s)]}
 function el(tag,cls,html){const e=document.createElement(tag);if(cls)e.className=cls;if(html!==undefined)e.innerHTML=html;return e}
 
 function toast(msg,type='ok'){
-  const t=el('div','toast '+(type||'ok'),msg);
+  const t=el('div','toast '+(type||'ok'));
+  t.textContent=msg;
   $('#toasts').appendChild(t);
   setTimeout(()=>t.remove(),2400);
 }
 
 async function api(url,opts={}){
+  const ctl=new AbortController();
+  const {timeout=15000,...fetchOpts}=opts;
+  const tm=setTimeout(()=>ctl.abort(),timeout);
   try{
-    const r=await fetch(url,opts);
-    if(!r.ok)throw new Error(await r.text()||r.statusText);
+    const r=await fetch(url,{...fetchOpts,signal:ctl.signal});
+    if(!r.ok){
+      let msg=await r.text();
+      try{msg=JSON.parse(msg).error||msg}catch(_){}
+      throw new Error(msg||r.statusText);
+    }
     const ct=r.headers.get('content-type')||'';
-    return ct.includes('json')?r.json():r.text();
-  }catch(e){toast(e.message||'Request failed','err');throw e}
+    return await (ct.includes('json')?r.json():r.text());
+  }catch(e){
+    toast(e.name==='AbortError'?'Device not responding (timed out)':(e.message||'Request failed'),'err');
+    throw e;
+  }finally{clearTimeout(tm)}
 }
 
 function fmtUptime(s){
@@ -267,6 +314,7 @@ function fmtUptime(s){
 function switchTab(t){
   $$('.tab').forEach(e=>e.classList.toggle('active',e.textContent.trim().toLowerCase()===t));
   $$('.panel').forEach(e=>e.classList.toggle('active',e.id==='p-'+t));
+  if(t==='dmx'&&!$('#dmx-root').firstChild)renderDmx();
 }
 
 /* ===== SETTINGS SUB-TABS ===== */
@@ -416,6 +464,7 @@ function renderSettings(){
         <option value="AEST-10AEDT,M10.1.0/2,M4.1.0/3"${c.timeZone&&c.timeZone.startsWith('AEST')?' selected':''}>Australia Eastern (AEST/AEDT)</option>
         <option value="NZST-12NZDT,M9.5.0/2,M4.1.0/3"${c.timeZone&&c.timeZone.startsWith('NZST')?' selected':''}>New Zealand (NZST/NZDT)</option>
         <option value="UTC0"${c.timeZone==='UTC0'||!c.timeZone?' selected':''}>UTC (no offset)</option>
+        ${tzKnown(c.timeZone)?'':`<option value="${esc(c.timeZone)}" selected>Custom (${esc(c.timeZone)})</option>`}
       </select></label>
     </div>
     <div class="trow"><label class="toggle"><input type="checkbox" id="s-timeDisplay24h" ${c.timeDisplay24h?'checked':''}><span class="slider"></span></label><span>24-Hour Display</span></div>
@@ -655,6 +704,7 @@ async function saveAllSettings(){
     await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
     C=await api('/api/config');
     renderSettings();
+    renderTriggers();
     toast('Settings saved!');
   }catch(e){
     toast('Save failed','err');
@@ -672,6 +722,7 @@ async function addDevice(){
     await api('/api/devices/add',{method:'POST'});
     C=await api('/api/config');
     renderDevices($('#st-devices'));
+    renderTriggers();
     toast('Device added!');
   }catch(e){toast('Failed','err')}
   finally{hideBusy();resumeLive();}
@@ -683,6 +734,7 @@ async function removeDevice(i){
     await api('/api/devices/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})});
     C=await api('/api/config');
     renderDevices($('#st-devices'));
+    renderTriggers();
     toast('Device removed.');
   }catch(e){toast('Failed','err')}
   finally{hideBusy();resumeLive();}
@@ -706,13 +758,19 @@ function deviceOpts(sel){
   const order=c.oscDeviceOrder||devs.map((_,i)=>i);
   const count=c.oscDeviceCount||devs.length;
   let h='';
+  let found=false;
   for(let di=0;di<count;di++){
     const i=order[di];
     const d=devs[i]||{};
     const idx=d.index!=null?d.index:i;
-    const label=esc(d.name||'Device '+(idx+1))+' ('+esc(d.ip||'0.0.0.0')+':'+esc(d.port||8000)+')';
+    let label=esc(d.name||'Device '+(idx+1))+' ('+esc(d.ip||'0.0.0.0')+':'+esc(d.port||8000)+')';
+    if(d.enabled===false)label+=' \u2014 disabled, output muted';
+    if(idx===sel)found=true;
     h+=`<option value="${idx}"${idx===sel?' selected':''}>${label}</option>`;
   }
+  // The firmware mutes an output whose device was removed; show that instead
+  // of silently displaying the first device in the list.
+  if(sel>=0&&!found)h=`<option value="${sel}" selected>\u26a0 Removed device ${sel+1} \u2014 output muted</option>`+h;
   return h;
 }
 
@@ -760,12 +818,16 @@ function waitForDeviceThenReload(msg,initialDelay){
 
 async function importConfig(input){
   if(!input.files.length)return;
+  const file=input.files[0];
+  input.value='';
+  if(!confirm('Import "'+file.name+'"?\n\nThis replaces all triggers and settings on this device, including hostname, network and security settings.'))return;
   const fd=new FormData();
-  fd.append('file',input.files[0]);
+  fd.append('file',file);
   try{
-    await api('/import_config',{method:'POST',body:fd});
-    toast('Config imported!');
-    waitForDeviceThenReload('Applying config...',1500);
+    const res=await api('/import_config',{method:'POST',body:fd,timeout:60000});
+    const warn=/Warning:[^<]*/.exec(String(res));
+    toast(warn?warn[0]:'Config imported!',warn?'err':'ok');
+    waitForDeviceThenReload('Applying config...',warn?4000:1500);
   }catch(e){}
 }
 
@@ -833,10 +895,21 @@ function doFactoryReset(){
 /* ===== TRIGGERS ===== */
 function renderTriggers(){
   const list=$('#trigger-list');
+  // Rebuilding the list must not throw away work in progress: carry unsaved
+  // edits (cards marked dirty) and which cards are open across the rebuild.
+  const drafts={},openIds=new Set();
+  $$('.card',list).forEach(card=>{
+    const idx=parseInt(card.id.slice(3));
+    if(isNaN(idx))return;
+    const body=$('#tbody-'+idx);
+    if(body&&body.classList.contains('open'))openIds.add(idx);
+    if(card.classList.contains('dirty'))drafts[idx]=getTriggerData(idx);
+  });
   list.innerHTML='';
   const order=(C.config||{}).triggerOrder||[];
   const sensors=(C.config||{}).sensors||[];
   triggerOrder=[...order];
+  Object.keys(drafts).forEach(k=>{if(sensors[k]&&order.includes(parseInt(k)))sensors[k]=drafts[k]});
 
   if(order.length===0){
     list.innerHTML='<div style="text-align:center;color:var(--fg3);padding:40px">No triggers configured. Click "Add Trigger" to get started.</div>';
@@ -855,6 +928,12 @@ function renderTriggers(){
     card.innerHTML=buildTriggerCard(idx,pos,s);
     list.appendChild(card);
     bindTriggerEvents(card,idx);
+    if(drafts[idx])card.classList.add('dirty');
+    if(openIds.has(idx)){
+      const body=$('#tbody-'+idx),arr=$('#arr-'+idx);
+      if(body)body.classList.add('open');
+      if(arr)arr.classList.add('open');
+    }
   });
 }
 
@@ -866,12 +945,12 @@ function buildTriggerCard(idx,pos,s){
     <span class="arrow" id="arr-${idx}">&#9654;</span>
     <label class="toggle" onclick="event.stopPropagation()"><input type="checkbox" id="ten-${idx}" ${s.enabled?'checked':''} onchange="quickSaveTrigger(${idx},'enabled',this.checked)"><span class="slider"></span></label>
     <span class="tname" id="tname-${idx}">${esc(s.name||'Trigger '+(idx+1))}</span>
-    <span id="tbadge-${idx}" style="font-size:11px;color:var(--fg3)">${triggerBadge(s)}</span>
+    <span id="tbadge-${idx}" class="tbadge">${esc(triggerBadge(s))}</span>
     <span class="tlive" id="tlive-${idx}"></span>
     <button class="btn-icon" onclick="event.stopPropagation();fireTrigger(${idx})" title="Test fire outputs">&#9658;</button>
     <button class="btn-icon" onclick="event.stopPropagation();duplicateTrigger(${idx})" title="Duplicate">&#10697;</button>
-    <button class="btn-icon" onclick="event.stopPropagation();moveTrigger(${idx},-1)" ${isFirst?'disabled':''}title="Move up">&#9650;</button>
-    <button class="btn-icon" onclick="event.stopPropagation();moveTrigger(${idx},1)" ${isLast?'disabled':''}title="Move down">&#9660;</button>
+    <button class="btn-icon" onclick="event.stopPropagation();moveTrigger(${idx},-1)" ${isFirst?'disabled':''} title="Move up">&#9650;</button>
+    <button class="btn-icon" onclick="event.stopPropagation();moveTrigger(${idx},1)" ${isLast?'disabled':''} title="Move down">&#9660;</button>
     <button class="btn-icon" onclick="event.stopPropagation();removeTrigger(${idx})" title="Delete" style="color:var(--red)">&times;</button>
   </div>
   <div class="card-body" id="tbody-${idx}">
@@ -880,12 +959,12 @@ function buildTriggerCard(idx,pos,s){
 }
 
 function buildTriggerBody(idx,s){
-  let h=`
+  let h=`<div class="tsum">${esc(triggerSummary(s))}</div>
   <div class="fg" style="margin-bottom:10px">
     <label><span>Name</span><input type="text" data-tf="name" value="${esc(s.name||'')}" onchange="$('#tname-${idx}').textContent=this.value"></label>
   </div>
   <div class="tsec">
-  <div class="tsec-label">Input<span class="ln"></span></div>
+  <div class="tsec-label">When<span class="ln"></span></div>
   <div class="fg">
     <label><span>Source</span><select data-tf="source" onchange="onSourceChange(${idx},this)">
       ${srcNames.map((n,i)=>`<option value="${i}"${i===s.source?' selected':''}>${n}</option>`).join('')}
@@ -932,11 +1011,15 @@ function buildTriggerBody(idx,s){
       h+=`</div>`;
       h+=`<div style="font-size:11px;color:var(--fg3);margin:4px 0 8px">Wired for you: reads HIGH = motion, no pull-up needed. HC-SR501 needs 5V power (data is 3.3V-safe); AM312 runs on 3.3V. Allow ~60s warm-up after power-on. Use Cooldown below to limit repeat fires; enable &quot;Send Off on release&quot; on an output to also send when motion stops.</div>`;
     }else{
-      h+=`<label><span>Pin</span><input type="number" data-tf="pin" value="${s.pin}"></label>`;
+      h+=`<label><span>Pin</span><input type="number" data-tf="pin" value="${s.pin}" oninput="updateWiring(${idx})"></label>`;
       h+=`</div>`;
       if([TYPES.BUTTON,TYPES.TOGGLE,TYPES.DIGITAL,TYPES.DBL,TYPES.TRP,TYPES.LONG,TYPES.GPIO].includes(s.type)){
-        h+=`<div class="trow"><label class="toggle"><input type="checkbox" data-tf="activeHigh" ${s.activeHigh?'checked':''}><span class="slider"></span></label><span>Active High</span></div>`;
-        h+=`<div class="trow"><label class="toggle"><input type="checkbox" data-tf="pullup" ${s.pullup?'checked':''}><span class="slider"></span></label><span>Internal Pull-Up</span></div>`;
+        h+=`<div class="trow"><label class="toggle"><input type="checkbox" data-tf="activeHigh" ${s.activeHigh?'checked':''} onchange="updateWiring(${idx})"><span class="slider"></span></label><span>Active High</span></div>`;
+        h+=`<div class="thint">Which level counts as \u201con\u201d. Off: the trigger fires when the pin is connected to GND. On: it fires when the pin goes HIGH (3.3 V).</div>`;
+        h+=`<div class="trow"><label class="toggle"><input type="checkbox" data-tf="pullup" ${s.pullup?'checked':''} onchange="updateWiring(${idx})"><span class="slider"></span></label><span>Internal Pull-Up</span></div>`;
+        h+=`<div class="thint">Holds the pin HIGH when nothing is connected, so an open switch reads steadily instead of picking up noise. Turn on for a switch wired to GND.</div>`;
+        const wn=wiringNote(s.pin,s.activeHigh,s.pullup);
+        h+=`<div class="wiring${wn.warn?' warn':''}" id="wire-${idx}">${wn.text}</div>`;
       }
       if(s.type===TYPES.ANALOG){
         h+=`<div class="trow"><label class="toggle"><input type="checkbox" data-tf="invert" ${s.invert?'checked':''}><span class="slider"></span></label><span>Invert Range</span></div>`;
@@ -1017,11 +1100,10 @@ function buildTriggerBody(idx,s){
 
   // Logic
   h+=`<div class="tsec">
-  <div class="tsec-label">Logic<span class="ln"></span></div>
+  <div class="tsec-label">Only if<span class="ln"></span></div>
 
   <div style="margin-bottom:10px">
-    <div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:6px">Condition — only fire if:</div>
-    <div class="trow"><label class="toggle"><input type="checkbox" data-tf="conditionEnabled" ${s.conditionEnabled?'checked':''} onchange="onConditionToggle(${idx},this.checked)"><span class="slider"></span></label><span>Enable Condition</span></div>`;
+    <div class="trow"><label class="toggle"><input type="checkbox" data-tf="conditionEnabled" ${s.conditionEnabled?'checked':''} onchange="onConditionToggle(${idx},this.checked)"><span class="slider"></span></label><span>Only fire when a variable matches</span></div>`;
   if(s.conditionEnabled){
     h+=`<div class="fg" style="margin-top:8px">
       <label><span>Variable Name</span><input type="text" data-tf="conditionVar" value="${esc(s.conditionVar||'')}" placeholder="e.g. armed"></label>
@@ -1044,12 +1126,12 @@ function buildTriggerBody(idx,s){
 
   // Outputs
   h+=`<div class="tsec">
-  <div class="tsec-label">Outputs (${(s.outputs||[]).length}/${5})<span class="ln"></span></div>`;
+  <div class="tsec-label">Then (${(s.outputs||[]).length}/${5})<span class="ln"></span></div>`;
   (s.outputs||[]).forEach((o,oi)=>{
     h+=buildOutputCard(idx,oi,o,s);
   });
   if((s.outputs||[]).length<5){
-    h+=`<button class="btn-sm btn-outline" style="margin-bottom:10px" onclick="addOutput(${idx})">+ Add Output</button>`;
+    h+=`<button class="btn-sm btn-outline" style="margin-bottom:10px" onclick="addOutput(${idx})">+ Add Action</button>`;
   }
   h+=`</div>`; // close outputs tsec
 
@@ -1062,15 +1144,16 @@ function buildOutputCard(idx,oi,o,s){
   // button in threshold mode; sensor types classify by type as before
   const isButton=s.source===SRC.SENSORS&&[TYPES.BUTTON,TYPES.TOGGLE,TYPES.DBL,TYPES.TRP,TYPES.LONG,TYPES.PIR,TYPES.GPIO,TYPES.DIGITAL].includes(s.type);
   const isAnalog=(s.source===SRC.SENSORS&&[TYPES.ANALOG,TYPES.ENCODER,TYPES.HCSR04].includes(s.type))||(s.source===SRC.DMX&&s.dmxInMode!==1);
+  let adv=`<label><span>Wait before sending (ms)</span><input type="number" data-of="delayMs" value="${o.delayMs||0}" min="0" step="100" placeholder="0"></label>`;
+  let advOpenNow=advOpen[idx+'-'+oi]||(o.delayMs||0)>0;
   let h=`<div class="out-card" data-oi="${oi}">
     <div class="out-header">
-      <span class="out-num">OUT ${oi+1}</span>
+      <span class="out-num">${oi+1}</span><span class="out-title">${esc(outTitle(o))}</span>
       <div style="flex:1"></div>
       ${(s.outputs||[]).length>1?`<button class="btn-icon" onclick="removeOutput(${idx},${oi})" title="Remove" style="color:var(--red)">&times;</button>`:''}
     </div>
     <div class="fg">
-      <label><span>Prewait (ms)</span><input type="number" data-of="delayMs" value="${o.delayMs||0}" min="0" step="100" placeholder="0"></label>
-      <label><span>Target</span><select data-of="target" onchange="onTargetChange(${idx},this)">
+      <label><span>Action</span><select data-of="target" onchange="onTargetChange(${idx},this)">
         ${targetNames.map((n,i)=>`<option value="${i}"${i===o.target?' selected':''}>${n}</option>`).join('')}
       </select></label>`;
 
@@ -1078,7 +1161,7 @@ function buildOutputCard(idx,oi,o,s){
     h+=`<label><span>Device</span><select data-of="device">${deviceOpts(o.device)}</select></label>`;
     if(isAnalog){
       h+=`<label class="full"><span>OSC Address</span><input type="text" data-of="oscAddress" value="${esc(o.oscAddress||'')}"></label>
-        <label><span>Output Mode</span><select data-of="outMode">${outModeNames.map((n,i)=>`<option value="${i}"${i===o.outMode?' selected':''}>${n}</option>`).join('')}</select></label>
+        <label><span>Output Mode</span><select data-of="outMode" onchange="onTargetChange(${idx},this)">${outModeNames.map((n,i)=>`<option value="${i}"${i===o.outMode?' selected':''}>${n}</option>`).join('')}</select></label>
         <label><span>Min</span><input type="number" data-of="outMin" value="${o.outMin}" step="any"></label>
         <label><span>Max</span><input type="number" data-of="outMax" value="${o.outMax}" step="any"></label>`;
       if(o.outMode===2){
@@ -1098,10 +1181,10 @@ function buildOutputCard(idx,oi,o,s){
     }
     if(isButton||s.source===SRC.TIME||s.source===SRC.OSC||(s.source===SRC.DMX&&s.dmxInMode===1)){
       h+=`<label class="full"><span>OSC Address</span><input type="text" data-of="oscAddress" value="${esc(o.oscAddress||'')}"></label>
-        <label><span>Output Mode</span><select data-of="outMode">${outModeNames.map((n,i)=>`<option value="${i}"${i===o.outMode?' selected':''}>${n}</option>`).join('')}</select></label>
-        <label><span>On Value</span><input type="number" data-of="outMax" value="${o.outMax}" step="any"></label>
-        <label><span>Off Value</span><input type="number" data-of="outMin" value="${o.outMin}" step="any"></label>`;
-      h+=`</div><div class="trow"><label class="toggle"><input type="checkbox" data-of="sendMinOnRelease" ${o.sendMinOnRelease?'checked':''}><span class="slider"></span></label><span>Send Off on release</span></div><div class="fg">`;
+        <label><span>Output Mode</span><select data-of="outMode" onchange="onTargetChange(${idx},this)">${outModeNames.map((n,i)=>`<option value="${i}"${i===o.outMode?' selected':''}>${n}</option>`).join('')}</select></label>
+        <label><span>On Value</span><input type="number" data-of="outMax" value="${o.outMax}" step="any"></label>`;
+      h+=`</div><div class="trow"><label class="toggle"><input type="checkbox" data-of="sendMinOnRelease" ${o.sendMinOnRelease?'checked':''} onchange="onTargetChange(${idx},this)"><span class="slider"></span></label><span>Also send a value on release</span></div><div class="fg">`;
+      if(o.sendMinOnRelease)h+=`<label><span>Off Value</span><input type="number" data-of="outMin" value="${o.outMin}" step="any"></label>`;
       if(o.outMode===2){
         h+=`<label><span>On String</span><input type="text" data-of="onString" value="${esc(o.onString||'')}"></label>
           <label><span>Off String</span><input type="text" data-of="offString" value="${esc(o.offString||'')}"></label>`;
@@ -1127,8 +1210,8 @@ function buildOutputCard(idx,oi,o,s){
       <label class="full"><span>Payload</span><input type="text" data-of="mqttPayload" value="${esc(o.mqttPayload||'{value}')}" placeholder="{value}"></label>`;
     h+=`</div><div class="trow"><label class="toggle"><input type="checkbox" data-of="mqttRetain" ${o.mqttRetain?'checked':''}><span class="slider"></span></label><span>Retain</span></div><div class="fg">`;
   }else if(o.target===TARGETS.DMX){
-    h+=`<label><span>Protocol</span><select data-of="dmxProtocol">${dmxProtos.map((n,i)=>`<option value="${i}"${i===o.dmxProtocol?' selected':''}>${n}</option>`).join('')}</select></label>
-      <label><span>Destination</span><select data-of="dmxDest">${dmxDests.map((n,i)=>`<option value="${i}"${i===o.dmxDest?' selected':''}>${n}</option>`).join('')}</select></label>`;
+    h+=`<label><span>Protocol</span><select data-of="dmxProtocol" onchange="onTargetChange(${idx},this)">${dmxProtos.map((n,i)=>`<option value="${i}"${i===o.dmxProtocol?' selected':''}>${n}</option>`).join('')}</select></label>
+      <label><span>Destination</span><select data-of="dmxDest" onchange="onTargetChange(${idx},this)">${dmxDests.map((n,i)=>`<option value="${i}"${i===o.dmxDest?' selected':''}>${n}</option>`).join('')}</select></label>`;
     if(o.dmxDest===1){
       h+=`<label><span>Device</span><select data-of="device">${deviceOpts(o.device)}</select></label>`;
     }
@@ -1142,7 +1225,7 @@ function buildOutputCard(idx,oi,o,s){
     h+=`<label><span>Channels <span style="font-weight:400;color:var(--fg3)">(e.g. 1,5,10-20)</span></span><input type="text" data-of="dmxChannels" value="${esc(o.dmxChannels||'1')}" placeholder="1,5,10-20"></label>
       <label><span>Min Value</span><input type="number" data-of="outMin" value="${o.outMin}" step="any"></label>
       <label><span>Max Value</span><input type="number" data-of="outMax" value="${o.outMax}" step="any"></label>
-      <label><span>Fade (ms)</span><input type="number" data-of="dmxFadeMs" value="${o.dmxFadeMs||0}" min="0"></label>`;
+      ${fadeField(o)}`;
   }else if(o.target===TARGETS.DMX_PRESET){
     h+=`<label><span>Protocol</span><select data-of="dmxProtocol">${dmxProtos.map((n,i)=>`<option value="${i}"${i===o.dmxProtocol?' selected':''}>${n}</option>`).join('')}</select></label>
       <label><span>Destination</span><select data-of="dmxDest" onchange="onTargetChange(${idx},this)">${dmxDests.map((n,i)=>`<option value="${i}"${i===o.dmxDest?' selected':''}>${n}</option>`).join('')}</select></label>`;
@@ -1159,8 +1242,40 @@ function buildOutputCard(idx,oi,o,s){
     });
     if(!selFound)pOpts=`<option value="${selId}" selected>Preset ${selId} (empty)</option>`+pOpts;
     h+=`<label><span>Preset</span><select data-of="dmxPreset">${pOpts}</select></label>
-      <label><span>Fade (ms)</span><input type="number" data-of="dmxFadeMs" value="${o.dmxFadeMs||0}" min="0"></label>
+      ${fadeField(o)}
       <label class="full" style="align-self:end"><a href="/dmx_presets" target="_blank" style="color:var(--acc);font-size:12px">${presets.length===0?'No presets saved yet — open the DMX Preset Editor':'Open DMX Preset Editor'} &#8599;</a></label>`;
+  }else if(o.target===TARGETS.DMX_LOOK){
+    const looks=DMX.dmxLooks||[];
+    const selLook=o.dmxPreset||1;
+    let lOpts='',lookFound=false;
+    looks.filter(l=>!l.unsaved).forEach(l=>{
+      const id=l.i+1;
+      if(id===selLook)lookFound=true;
+      lOpts+=`<option value="${id}"${id===selLook?' selected':''}>${esc(l.name||'Look '+id)}</option>`;
+    });
+    if(!lookFound)lOpts=`<option value="${selLook}" selected>⚠ Look ${selLook} does not exist</option>`+lOpts;
+    h+=`<label><span>Look</span><select data-of="dmxPreset" onchange="onTargetChange(${idx},this)">${lOpts}</select></label>`+fadeField(o);
+    if(isAnalog){
+      h+=`<label class="full"><div class="hint">The input level sets the look's intensity, so Fade is not used.</div></label>`;
+    }else{
+      const rm=o.outMode||0;
+      h+=`<label class="full"><span>Afterwards</span><select data-of="outMode">
+        <option value="0"${rm===0?' selected':''}>Stay on this look</option>
+        ${isButton?`<option value="1"${rm===1?' selected':''}>Go back to how it was when released</option>`:''}
+        <option value="2"${rm===2?' selected':''}>Toggle: next time, fade this look out</option>
+      </select></label>`;
+    }
+    if(!looks.length)h+=`<label class="full"><div class="hint">No looks yet. Make one in the DMX tab.</div></label>`;
+    const lo=DMX.dmxLookOut||{p:1,d:0,dev:0};
+    const dd=(o.dmxDest===0||o.dmxDest===1)?o.dmxDest:2;
+    adv+=`<label><span>Send to</span><select data-of="dmxDest" onchange="onTargetChange(${idx},this)">
+        <option value="2"${dd===2?' selected':''}>DMX tab setting (${dmxProtos[lo.p]||''}, ${lo.d===1?'one device':'broadcast'})</option>
+        <option value="0"${dd===0?' selected':''}>Broadcast</option>
+        <option value="1"${dd===1?' selected':''}>One device</option>
+      </select></label>`;
+    if(dd!==2)adv+=`<label><span>Protocol</span><select data-of="dmxProtocol">${dmxProtos.map((n,i)=>`<option value="${i}"${i===o.dmxProtocol?' selected':''}>${n}</option>`).join('')}</select></label>`;
+    if(dd===1)adv+=`<label><span>Device</span><select data-of="device">${deviceOpts(o.device)}</select></label>`;
+    if(dd!==2)advOpenNow=true;
   }else if(o.target===TARGETS.SET_VAR){
     h+=`<label><span>Variable Name</span><input type="text" data-of="setVarName" value="${esc(o.setVarName||'')}" placeholder="e.g. armed"></label>
       <label><span>On Value</span><input type="number" data-of="setVarValue" value="${o.setVarValue||0}" step="any"></label>
@@ -1170,6 +1285,7 @@ function buildOutputCard(idx,oi,o,s){
   // Reboot and Reset Cooldowns have no extra fields
 
   h+=`</div>`;
+  h+=`<details class="adv" ${advOpenNow?'open':''} ontoggle="advOpen['${idx}-${oi}']=this.open"><summary>Advanced</summary><div class="fg">${adv}</div></details>`;
   h+=`</div>`;
   return h;
 }
@@ -1221,9 +1337,18 @@ function onTimeTypeChange(idx,sel){
   s.timeType=parseInt(sel.value);
   refreshTriggerBody(idx,s);
 }
+const advOpen={};
+function fadeField(o){
+  return `<label><span>Fade (seconds)</span><input type="number" min="0" step="0.1" value="${(o.dmxFadeMs||0)/1000}" oninput="this.nextElementSibling.value=Math.round((parseFloat(this.value)||0)*1000)"><input type="hidden" data-of="dmxFadeMs" value="${o.dmxFadeMs||0}"></label>`;
+}
 function onTargetChange(idx,sel){
   // Re-collect and refresh
   const s=getTriggerData(idx);
+  if(sel&&sel.dataset.of==='target'&&parseInt(sel.value)===TARGETS.DMX_LOOK){
+    // A new look action starts simple: the DMX tab's output, stay on, 1 s fade
+    const oc=sel.closest('.out-card'),o=oc&&s.outputs[parseInt(oc.dataset.oi)];
+    if(o){o.dmxDest=2;o.outMode=0;if(!o.dmxFadeMs)o.dmxFadeMs=1000;const f=(DMX.dmxLooks||[])[0];if(f)o.dmxPreset=f.i+1;}
+  }
   refreshTriggerBody(idx,s);
 }
 function onCooldownToggle(idx,checked){
@@ -1243,6 +1368,7 @@ function refreshTriggerBody(idx,s){
   body.innerHTML=buildTriggerBody(idx,s);
   body.classList.add('open');
   $('#arr-'+idx).classList.add('open');
+  const dc=$('#tc-'+idx);if(dc)dc.classList.add('dirty');
   // Update local config
   const sensors=C.config.sensors||(C.config.sensors=[]);
   sensors[idx]=s;
@@ -1305,10 +1431,52 @@ function presetPoints(text){
   return n;
 }
 
+function whenText(s){
+  const p='pin '+s.pin;
+  if(s.source===SRC.TIME)return 'the scheduled time comes';
+  if(s.source===SRC.OSC)return 'OSC '+(s.oscInAddress||'(no address)')+' arrives';
+  if(s.source===SRC.DMX)return 'DMX input '+(s.dmxInUniverse||1)+'/'+(s.dmxInChannel||1)+' changes';
+  switch(s.type){
+    case TYPES.ANALOG:return 'the fader on '+p+' moves';
+    case TYPES.BUTTON:return 'the button on '+p+' is pressed';
+    case TYPES.TOGGLE:return 'the switch on '+p+' is flipped';
+    case TYPES.DBL:return 'the button on '+p+' is double-clicked';
+    case TYPES.TRP:return 'the button on '+p+' is triple-clicked';
+    case TYPES.LONG:return 'the button on '+p+' is held down';
+    case TYPES.ENCODER:return 'the encoder turns';
+    case TYPES.HCSR04:return 'the distance sensor reading changes';
+    case TYPES.PIR:return 'motion is detected on '+p;
+    default:return p+' changes';
+  }
+}
+function lookName(id){
+  const l=(DMX.dmxLooks||[]).find(x=>x.i+1===id);
+  return l?(l.name||'Look '+id):'Look '+id+' (missing)';
+}
+function outTitle(o){
+  switch(o.target){
+    case TARGETS.OSC:return 'send OSC '+(o.oscAddress||'');
+    case TARGETS.UDP:return 'send UDP';
+    case TARGETS.GPIO:return 'switch pin '+(o.gpioPin!=null?o.gpioPin:'');
+    case TARGETS.HTTP:return 'call a web address';
+    case TARGETS.MQTT:return 'publish MQTT';
+    case TARGETS.DMX:return 'set DMX channels';
+    case TARGETS.DMX_PRESET:return 'run DMX preset '+(o.dmxPreset||1);
+    case TARGETS.DMX_LOOK:return 'fade to look "'+lookName(o.dmxPreset||1)+'"';
+    case TARGETS.SET_VAR:return 'set variable '+(o.setVarName||'');
+    case TARGETS.REBOOT:return 'reboot';
+    case TARGETS.RESET_CD:return 'reset cooldowns';
+    default:return targetNames[o.target]||'';
+  }
+}
+function triggerSummary(s){
+  const acts=(s.outputs||[]).map(outTitle).filter(Boolean);
+  const ops=['=','≠','>','<','≥','≤'];
+  const cond=s.conditionEnabled&&s.conditionVar?', only if '+s.conditionVar+' '+(ops[s.conditionOp]||'=')+' '+(s.conditionValue||0):'';
+  return 'When '+whenText(s)+cond+' → '+(acts.length?acts.join(', then '):'do nothing');
+}
 function triggerBadge(s){
-  const src=s.source===SRC.SENSORS?(typeNames[s.type]||''):(srcNames[s.source]||'');
-  const tgt=s.outputs&&s.outputs[0]?(' → '+(targetNames[s.outputs[0].target]||'')):'';
-  return src+tgt;
+  return triggerSummary(s).replace(/^When /,'');
 }
 
 async function saveTrigger(idx){
@@ -1318,6 +1486,7 @@ async function saveTrigger(idx){
     const resp=await api('/api/trigger/'+idx,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});
     C.config.sensors[idx]=resp;
     refreshTriggerBody(idx,resp);
+    const sc=$('#tc-'+idx);if(sc)sc.classList.toggle('dirty',false);
     const badge=$('#tbadge-'+idx);if(badge)badge.textContent=triggerBadge(resp);
     const tname=$('#tname-'+idx);if(tname)tname.textContent=resp.name||'Trigger '+(idx+1);
     toast('Trigger saved!');
@@ -1332,8 +1501,10 @@ async function quickSaveTrigger(idx,key,val){
   s[key]=val;
   pauseLive();
   try{
-    const resp=await api('/api/trigger/'+idx,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});
-    C.config.sensors[idx]=resp;
+    const resp=await api('/api/trigger/'+idx,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({[key]:val})});
+    const qc=$('#tc-'+idx);
+    if(qc&&qc.classList.contains('dirty'))s[key]=resp[key];
+    else C.config.sensors[idx]=resp;
   }catch(e){
     // Revert local state and the checkbox so the UI doesn't lie about firmware state
     s[key]=prev;
@@ -1490,6 +1661,11 @@ async function pollLive(){
     $('#bar-time').textContent=d.time||'';
     $('#bar-dot').classList.toggle('off',false);
     $('#ap-banner').classList.toggle('hidden',!d.apMode);
+    const sb=$('#storage-banner');
+    sb.textContent=d.storageFull?'Settings storage is full \u2014 recent changes may NOT have been saved. Delete unused triggers or DMX presets, then save again.':(d.storageLow?'Settings storage is nearly full ('+d.storageFree+' entries left).':'');
+    sb.classList.toggle('hidden',!(d.storageFull||d.storageLow));
+    sb.style.background=d.storageFull?'var(--red,#dc2626)':'var(--yellow)';
+    sb.style.color=d.storageFull?'#fff':'#1a1a1a';
     // Per-trigger live readings on the card headers
     (d.triggers||[]).forEach(t=>{
       const elv=$('#tlive-'+t.index);
@@ -1515,14 +1691,272 @@ async function pollLive(){
 }
 
 /* ===== ESCAPE HTML ===== */
+/* ===== DMX TAB: FIXTURES + LOOKS ===== */
+let DMX={dmxFixtures:[],dmxLooks:[],maxFixtures:16,maxLooks:24};
+const fxTypes=['Dimmer (1 ch)','RGB (3 ch)','RGBW (4 ch)','Dimmer + RGB (4 ch)'];
+const fxFoot=[1,3,4,4];
+let dmxPrev={on:false};
+function dmxOutNow(){
+  const p=$('#dmxo-p'),d=$('#dmxo-d'),dev=$('#dmxo-dev');
+  return p?{p:parseInt(p.value)||0,d:parseInt(d.value)||0,dev:parseInt(dev.value)||0}:(DMX.dmxLookOut||{});
+}
+async function saveDmxOut(){
+  showBusy('Saving output...');
+  try{
+    const r=await api('/api/dmx/output',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(dmxOutNow())});
+    DMX.dmxLookOut=r.dmxLookOut;
+    renderTriggers();
+    toast('DMX output saved!');
+  }catch(e){}
+  finally{hideBusy();}
+}
+let dmxOpenLook=-1;
+let dmxPrevTimer=null;
+
+function hex2(n){return('0'+Math.max(0,Math.min(255,n|0)).toString(16)).slice(-2)}
+function fxRange(f){const n=fxFoot[f.type]*f.count;return{from:f.address,to:f.address+n-1,n}}
+function fxProblems(list){
+  const msgs=[];
+  list.forEach((f,a)=>{
+    const r=fxRange(f);
+    if(r.to>512)msgs.push(`${f.name||'Fixture'} runs past channel 512; it will be shortened.`);
+    list.forEach((g,b)=>{
+      if(b<=a||g.universe!==f.universe)return;
+      const q=fxRange(g);
+      if(r.from<=q.to&&q.from<=r.to)msgs.push(`${f.name||'Fixture'} and ${g.name||'Fixture'} overlap on universe ${f.universe}.`);
+    });
+  });
+  return msgs;
+}
+function collectFixtures(){
+  return $$('.fxrow',$('#dmx-root')).map(r=>({
+    i:parseInt(r.dataset.i),
+    name:$('[data-fx=name]',r).value.trim(),
+    type:parseInt($('[data-fx=type]',r).value)||0,
+    universe:Math.max(1,parseInt($('[data-fx=universe]',r).value)||1),
+    address:Math.max(1,parseInt($('[data-fx=address]',r).value)||1),
+    count:Math.max(1,parseInt($('[data-fx=count]',r).value)||1)
+  }));
+}
+function fxInfoUpdate(){
+  const list=collectFixtures();
+  list.forEach(f=>{
+    const el=$('#fxi-'+f.i);if(!el)return;
+    const r=fxRange(f);
+    el.textContent=`Universe ${f.universe}, channels ${r.from}–${Math.min(512,r.to)} (${r.n} ch)`;
+  });
+  const p=fxProblems(list),box=$('#fx-problems');
+  if(box){box.textContent=p.join(' ');box.classList.toggle('hidden',!p.length);}
+}
+function renderDmx(){
+  const root=$('#dmx-root');if(!root)return;
+  const fx=DMX.dmxFixtures||[],looks=DMX.dmxLooks||[];
+  let h=`<div class="dmx-h">Fixtures</div><div class="card"><div class="card-body open">`;
+  if(!fx.length)h+=`<div class="fxinfo">No fixtures yet. A fixture tells StageMod where a light sits in DMX, so looks can set it by colour instead of channel numbers.</div>`;
+  fx.forEach(f=>{
+    h+=`<div class="fxrow" data-i="${f.i}">
+      <label><span>Name</span><input type="text" data-fx="name" maxlength="19" value="${esc(f.name||'')}"></label>
+      <label><span>Type</span><select data-fx="type" onchange="fxInfoUpdate()">${fxTypes.map((n,i)=>`<option value="${i}"${i===f.type?' selected':''}>${n}</option>`).join('')}</select></label>
+      <label><span>Universe</span><input type="number" data-fx="universe" min="1" max="40" value="${f.universe}" oninput="fxInfoUpdate()"></label>
+      <label><span>Address</span><input type="number" data-fx="address" min="1" max="512" value="${f.address}" oninput="fxInfoUpdate()"></label>
+      <label><span>Count</span><input type="number" data-fx="count" min="1" max="512" value="${f.count}" oninput="fxInfoUpdate()"></label>
+      <button class="btn-icon" title="Remove fixture" onclick="removeFixture(${f.i})">&#10005;</button>
+    </div><div class="fxinfo" id="fxi-${f.i}"></div>`;
+  });
+  h+=`<div class="fxinfo warn hidden" id="fx-problems"></div>
+    <div class="fxinfo">Count is how many identical units sit in a row: for a 25-pixel RGB strip use type RGB with count 25.</div>
+    <div class="actions"><button class="btn-outline" onclick="addFixture()">+ Add Fixture</button><button onclick="saveFixtures()">Save Fixtures</button></div>
+  </div></div>`;
+
+  const lo=DMX.dmxLookOut||{p:1,d:0,dev:0};
+  h+=`<div class="dmx-h">Output</div><div class="card"><div class="card-body open">
+    <div class="fg">
+      <label><span>Protocol</span><select id="dmxo-p">${dmxProtos.map((n,i)=>`<option value="${i}"${i===lo.p?' selected':''}>${n}</option>`).join('')}</select></label>
+      <label><span>Send to</span><select id="dmxo-d" onchange="$('#dmxo-devl').classList.toggle('hidden',this.value!=='1')"><option value="0"${lo.d!==1?' selected':''}>Broadcast</option><option value="1"${lo.d===1?' selected':''}>One device</option></select></label>
+      <label id="dmxo-devl" class="${lo.d===1?'':'hidden'}"><span>Device</span><select id="dmxo-dev">${deviceOpts(lo.dev)}</select></label>
+    </div>
+    <div class="fxinfo">Every look is sent here unless a trigger action says otherwise. Protocols are switched on in Settings, Protocols.</div>
+    <div class="actions"><button onclick="saveDmxOut()">Save Output</button></div>
+  </div></div>
+  <div class="dmx-h">Looks</div>
+  <div class="trow"><label class="toggle"><input type="checkbox" id="dmx-prev-on" ${dmxPrev.on?'checked':''} onchange="dmxPrev.on=this.checked;if(this.checked)previewOpenLook()"><span class="slider"></span></label><span>Live preview while editing</span></div>
+  <div class="fxinfo">Preview sends the look to the lights as you change it. Nothing is saved until you press Save Look.</div>`;
+
+  if(!looks.length)h+=`<div class="fxinfo">No looks yet.</div>`;
+  looks.forEach(l=>{
+    const open=l.i===dmxOpenLook;
+    h+=`<div class="card" id="lk-${l.i}"><div class="card-header" onclick="toggleLook(${l.i})">
+        <span class="tname">${esc(l.name||'Look '+(l.i+1))}${l.unsaved?' <span style="color:var(--yellow);font-size:11px">unsaved</span>':''}</span>
+        <button class="btn-icon" title="Send this look to the lights" onclick="event.stopPropagation();showLook(${l.i})">&#9654;</button>
+      </div><div class="card-body${open?' open':''}">`;
+    if(open){
+      h+=`<div class="fg"><label class="full"><span>Name</span><input type="text" id="lkname-${l.i}" maxlength="19" value="${esc(l.name||'')}"></label></div>`;
+      if(!fx.length)h+=`<div class="fxinfo">Add a fixture first.</div>`;
+      fx.forEach(f=>{
+        const e=(l.e||[]).find(r=>r[0]===f.i)||[f.i,0,255,255,255,0,255];
+        const hasColour=f.type!==0,hasW=f.type===2;
+        h+=`<div class="lkrow${e[1]?'':' off'}" data-f="${f.i}">
+          <label class="toggle" title="Include this fixture in the look"><input type="checkbox" data-lk="mode" ${e[1]?'checked':''} onchange="this.closest('.lkrow').classList.toggle('off',!this.checked);lookChanged()"><span class="slider"></span></label>
+          <div><div class="lkname">${esc(f.name||'Fixture '+(f.i+1))}</div><div class="lksub">${e[1]?'':'left alone'}</div></div>
+          ${hasColour?`<input type="color" data-lk="rgb" value="#${hex2(e[2])}${hex2(e[3])}${hex2(e[4])}" oninput="lookChanged()">`:'<span></span>'}
+          <label><span>Intensity</span><input type="range" data-lk="dim" min="0" max="255" value="${e[6]}" oninput="lookChanged()"></label>
+          ${hasW?`<label><span>White</span><input type="range" data-lk="w" min="0" max="255" value="${e[5]}" oninput="lookChanged()"></label>`:'<span></span>'}
+        </div>`;
+      });
+      h+=`<div class="fxinfo">Switch a fixture off here to leave it as it is when this look runs. To turn a light off, keep it on and set Intensity to 0.</div>
+        <div class="actions"><button onclick="saveLook(${l.i})">Save Look</button><button class="btn-outline" onclick="showLook(${l.i})">Send to Lights</button><button class="btn-danger" onclick="deleteLook(${l.i})">Delete</button></div>`;
+    }
+    h+=`</div></div>`;
+  });
+  h+=`<div class="actions"><button onclick="addLook()">+ Add Look</button></div>`;
+  root.innerHTML=h;
+  fxInfoUpdate();
+}
+function addFixture(){
+  const list=collectFixtures();
+  const used=new Set(list.map(f=>f.i));
+  let i=0;while(used.has(i))i++;
+  if(i>=(DMX.maxFixtures||16)){toast('Fixture limit reached','err');return;}
+  let next=1;const u=list.length?list[list.length-1].universe:1;
+  list.forEach(f=>{if(f.universe===u)next=Math.max(next,fxRange(f).to+1)});
+  if(next>512)next=1;
+  list.push({i,name:'Fixture '+(i+1),type:1,universe:u,address:next,count:1});
+  DMX.dmxFixtures=list;renderDmx();
+}
+function removeFixture(i){
+  DMX.dmxFixtures=collectFixtures().filter(f=>f.i!==i);renderDmx();
+}
+async function saveFixtures(){
+  const fixtures=collectFixtures();
+  showBusy('Saving fixtures...');
+  try{
+    const unsaved=(DMX.dmxLooks||[]).filter(l=>l.unsaved);
+    DMX=await api('/api/dmx/fixtures',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fixtures})});
+    DMX.dmxLooks=(DMX.dmxLooks||[]).concat(unsaved);
+    renderDmx();renderTriggers();
+    toast('Fixtures saved!');
+  }catch(e){}
+  finally{hideBusy();}
+}
+function collectLook(i){
+  const card=$('#lk-'+i);if(!card)return null;
+  const nameEl=$('#lkname-'+i);
+  const e=$$('.lkrow',card).map(r=>{
+    const rgb=$('[data-lk=rgb]',r),w=$('[data-lk=w]',r);
+    const hex=rgb?rgb.value:'#ffffff';
+    return[parseInt(r.dataset.f),$('[data-lk=mode]',r).checked?1:0,
+      parseInt(hex.slice(1,3),16),parseInt(hex.slice(3,5),16),parseInt(hex.slice(5,7),16),
+      w?parseInt(w.value):0,parseInt($('[data-lk=dim]',r).value)];
+  });
+  return{i,name:nameEl?nameEl.value.trim():'',e};
+}
+function keepOpenLookEdits(){
+  if(dmxOpenLook<0)return;
+  const cur=collectLook(dmxOpenLook),l=(DMX.dmxLooks||[]).find(x=>x.i===dmxOpenLook);
+  if(cur&&l&&cur.e.length){l.name=cur.name;l.e=cur.e;}
+}
+function toggleLook(i){
+  keepOpenLookEdits();
+  dmxOpenLook=(dmxOpenLook===i)?-1:i;
+  renderDmx();
+  if(dmxPrev.on)previewOpenLook();
+}
+function addLook(){
+  keepOpenLookEdits();
+  const used=new Set((DMX.dmxLooks||[]).map(l=>l.i));
+  let i=0;while(used.has(i))i++;
+  if(i>=(DMX.maxLooks||24)){toast('Look limit reached','err');return;}
+  const e=(DMX.dmxFixtures||[]).map(f=>[f.i,1,255,255,255,0,255]);
+  (DMX.dmxLooks=DMX.dmxLooks||[]).push({i,name:'Look '+(i+1),e,unsaved:true});
+  dmxOpenLook=i;renderDmx();
+}
+function lookChanged(){
+  const l=(DMX.dmxLooks||[]).find(x=>x.i===dmxOpenLook);
+  if(l&&!l.unsaved){l.unsaved=true;}
+  if(!dmxPrev.on)return;
+  clearTimeout(dmxPrevTimer);
+  dmxPrevTimer=setTimeout(previewOpenLook,120);
+}
+async function sendPreview(look,fade){
+  if(!look)return;
+  try{
+    const r=await api('/api/dmx/look',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(Object.assign({preview:true,e:look.e,fade:fade||0},dmxOutNow()))});
+    if(r&&r.ok===false)toast('Nothing to send: the look has no fixtures switched on','err');
+  }catch(e){dmxPrev.on=false;const cb=$('#dmx-prev-on');if(cb)cb.checked=false;}
+}
+function previewOpenLook(){if(dmxOpenLook>=0)sendPreview(collectLook(dmxOpenLook),0);}
+function showLook(i){
+  const l=(i===dmxOpenLook?collectLook(i):null)||(DMX.dmxLooks||[]).find(x=>x.i===i);
+  sendPreview(l,500);
+}
+async function saveLook(i){
+  const look=collectLook(i);if(!look)return;
+  if(!look.name)look.name='Look '+(i+1);
+  showBusy('Saving look...');
+  try{
+    const unsaved=(DMX.dmxLooks||[]).filter(l=>l.unsaved&&l.i!==i);
+    DMX=await api('/api/dmx/look',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(look)});
+    DMX.dmxLooks=(DMX.dmxLooks||[]).concat(unsaved);
+    renderDmx();renderTriggers();
+    toast('Look saved!');
+  }catch(e){}
+  finally{hideBusy();}
+}
+async function deleteLook(i){
+  const l=(DMX.dmxLooks||[]).find(x=>x.i===i);
+  if(!confirm('Delete "'+((l&&l.name)||'this look')+'"? Triggers that use it will do nothing.'))return;
+  showBusy('Deleting look...');
+  try{
+    const unsaved=(DMX.dmxLooks||[]).filter(x=>x.unsaved&&x.i!==i);
+    DMX=await api('/api/dmx/look',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({i,delete:true})});
+    DMX.dmxLooks=(DMX.dmxLooks||[]).concat(unsaved);
+    if(dmxOpenLook===i)dmxOpenLook=-1;
+    renderDmx();renderTriggers();
+    toast('Look deleted.');
+  }catch(e){}
+  finally{hideBusy();}
+}
+
+/* ===== WIRING HELP (Active High / Internal Pull-Up) ===== */
+function wiringNote(pin,activeHigh,pullup){
+  const p=esc(pin);
+  const noPull=[34,35,36,39].includes(parseInt(pin));
+  if(pullup&&noPull)return{warn:true,text:`\u26a0 Pin ${p} has no internal pull-up (input-only pin). Add a 10 k\u03a9 resistor from pin ${p} to 3.3 V, or use another pin.`};
+  if(!activeHigh&&pullup)return{warn:false,text:`Wiring: connect the switch between pin ${p} and GND. The trigger fires when the switch closes.`};
+  if(activeHigh&&!pullup)return{warn:false,text:`Wiring: connect the switch between pin ${p} and 3.3 V, with a 10 k\u03a9 resistor from pin ${p} to GND. Or connect a sensor output that goes HIGH when active.`};
+  if(!activeHigh&&!pullup)return{warn:true,text:`\u26a0 Pin ${p} is floating while the switch is open and can fire at random. Turn on Internal Pull-Up, or add a 10 k\u03a9 resistor from pin ${p} to 3.3 V.`};
+  return{warn:true,text:`\u26a0 The pull-up holds pin ${p} HIGH, so this trigger reads as \u201con\u201d until something pulls the pin to GND. For a switch wired to GND, turn Active High off.`};
+}
+function updateWiring(idx){
+  const card=$('#tc-'+idx),box=$('#wire-'+idx);
+  if(!card||!box)return;
+  const g=k=>$('[data-tf="'+k+'"]',card);
+  const pin=g('pin'),ah=g('activeHigh'),pu=g('pullup');
+  if(!pin||!ah||!pu)return;
+  const wn=wiringNote(pin.value,ah.checked,pu.checked);
+  box.innerHTML=wn.text;
+  box.classList.toggle('warn',wn.warn);
+}
+function tzKnown(t){
+  return !t||['EST','CST','MST7M','PST','AKST','HST','GMT0','CET','EET','AEST','NZST'].some(p=>t.startsWith(p))||['MST7','JST-9','CST-8','UTC0'].includes(t);
+}
 function esc(s){
   if(typeof s!=='string')return String(s==null?'':s);
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 /* ===== INIT ===== */
+let initBound=false;
 async function init(){
+  if(!initBound){
+  initBound=true;
   initSettingsTabs();
+  // Mark a trigger card as having unsaved edits as soon as a field in it changes
+  ['input','change'].forEach(ev=>$('#trigger-list').addEventListener(ev,e=>{
+    const b=e.target.closest&&e.target.closest('.card-body');
+    if(b){const c=b.closest('.card');if(c)c.classList.add('dirty');}
+  }));
   // Enter key saves — find the closest save button and click it
   document.addEventListener('keydown',function(e){
     if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.type!=='checkbox'){
@@ -1535,9 +1969,11 @@ async function init(){
       if(st){saveAllSettings();return;}
     }
   });
+  }
   try{
     C=await api('/api/config');
     ST=await api('/api/status');
+    try{DMX=await api('/api/dmx');}catch(e){}
     if(!C.config.sensors) C.config.sensors=[];
     renderSettings();
     renderTriggers();
