@@ -15,6 +15,7 @@
 #include <esp_log.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <Wire.h>
 #include <WiFiUdp.h>
 #include <time.h>
 #include <sys/time.h>
@@ -44,7 +45,7 @@ const IPAddress DEFAULT_DNS2(8, 8, 8, 8);
 const char* DEFAULT_WIFI_SSID = "";
 const char* DEFAULT_WIFI_PASS = "";
 const char* DEFAULT_USERNAME = "admin";
-const char* FIRMWARE_VERSION = "0.17.3";
+const char* FIRMWARE_VERSION = "0.18.0";
 const char* DEFAULT_NTP_SERVER = "pool.ntp.org";
 const uint8_t DEFAULT_TIME_MODE = 0; // 0 = NTP, 1 = Manual
 const char* DEFAULT_TIMEZONE = "PST8PDT,M3.2.0/2,M11.1.0/2";
@@ -95,7 +96,8 @@ enum SensorSource {
   SRC_SENSORS = 0,
   SRC_TIME = 1,
   SRC_OSC = 2,
-  SRC_DMX = 3
+  SRC_DMX = 3,
+  SRC_NFC = 4    // on while a phone is on the NFC tag
 };
 
 enum DmxInTriggerMode {
@@ -145,7 +147,9 @@ enum OutputTarget {
   OUT_TARGET_MQTT = 6,
   OUT_TARGET_DMX = 7,
   OUT_TARGET_DMX_PRESET = 8,
-  OUT_TARGET_SET_VAR = 9
+  OUT_TARGET_SET_VAR = 9,
+  OUT_TARGET_DMX_LOOK = 10,  // look index (1-based) is stored in dmxPreset
+  OUT_TARGET_NFC_URL = 11    // URL is stored in httpUrl
 };
 
 enum DmxProtocol {
@@ -155,7 +159,8 @@ enum DmxProtocol {
 
 enum DmxDestinationMode {
   DMX_DEST_AUTO = 0,
-  DMX_DEST_UNICAST = 1
+  DMX_DEST_UNICAST = 1,
+  DMX_DEST_DEFAULT = 2   // look outputs only: use the output set in the DMX tab
 };
 
 enum DmxInputSourceMode {
@@ -193,6 +198,15 @@ const NetMode DEFAULT_NET_MODE = NET_WIFI;
 #endif
 
 const int RESET_BUTTON_PIN = 34;
+// I2C pins for the optional ST25DV NFC tag. 21/22 carry Ethernet on the PoE board.
+#if USE_ETHERNET
+const int NFC_SDA_PIN = 13;
+const int NFC_SCL_PIN = 16;
+#else
+const int NFC_SDA_PIN = 21;
+const int NFC_SCL_PIN = 22;
+#endif
+const unsigned int NFC_MAX_URL = 200;
 const unsigned long RESET_HOLD_MS = 5000;
 const unsigned long RESET_ARM_MS = 500;
 
@@ -327,6 +341,8 @@ struct Config {
   uint16_t oscInPort;
   bool artnetEnabled;
   bool sacnEnabled;
+  bool nfcEnabled;
+  String nfcUrl;     // written to the tag at startup and when changed; empty = leave the tag alone
   bool dmxInArtNetEnabled;
   bool dmxInSacnEnabled;
   uint8_t dmxInSourceMode;
@@ -399,6 +415,7 @@ unsigned long multiPressStartMs[MAX_TRIGGERS];
 unsigned long multiLastReleaseMs[MAX_TRIGGERS];
 unsigned long lastAnalogPrintMs[MAX_TRIGGERS];
 time_t lastTimeFireEpoch[MAX_TRIGGERS];
+static const long TIME_TRIGGER_GRACE_SEC = 5;
 uint32_t lastTimeFireDay[MAX_TRIGGERS];
 uint32_t gpioPulseUntilByPin[40];
 int8_t gpioPwmChannelByPin[40];
@@ -415,6 +432,18 @@ struct PendingOutput {
 };
 const int MAX_PENDING_OUTPUTS = 20;
 PendingOutput pendingOutputs[MAX_PENDING_OUTPUTS];
+
+// Drop queued Prewait outputs for one trigger (or all with -1). Called when a
+// trigger is saved or deleted, so an output that was edited or removed cannot
+// still fire later from a stale queue entry.
+static void clearPendingOutputs(int sensorIndex) {
+  for (int i = 0; i < MAX_PENDING_OUTPUTS; i++) {
+    if (!pendingOutputs[i].active) continue;
+    if (sensorIndex >= 0 && pendingOutputs[i].sensorIndex != sensorIndex) continue;
+    pendingOutputs[i].active = false;
+    pendingOutputs[i].addr = "";
+  }
+}
 
 const int MAX_GLOBAL_VARS = 16;
 struct GlobalVar {
@@ -610,6 +639,16 @@ static String removeDmxUniverseRows(const String& text, int universe);
 static String serializeDmxUniverseRows(int universe, const int16_t values[512]);
 static int totalDmxPresetPointsExcluding(int excludeIndex);
 static bool triggerDmxPreset(const SensorConfig::OutputConfig& out);
+static void nfcSetUrl(String url);
+static bool nfcPhonePresent();
+static bool hasPinConflict(int index);
+static bool triggerDmxLook(const SensorConfig::OutputConfig& out, float master, bool quiet);
+static void fireDmxLook(int triggerIndex, int outputIndex, const SensorConfig::OutputConfig& out, bool pressed);
+static void fixturesLooksToJson(JsonObject root);
+static void fixturesLooksFromJson(JsonObject root);
+static void loadFixturesAndLooks();
+static void saveAllFixturesAndLooks();
+static void clearFixturesAndLooksStorage();
 static void tickDmxPresetFade();
 static void handleDmxPresetEditor();
 static bool matchOscAddressPattern(const String& pattern, const String& value);
@@ -902,6 +941,10 @@ static String jsonEscape(const String& s) {
       out += "\\r";
     } else if (c == '\t') {
       out += "\\t";
+    } else if (static_cast<uint8_t>(c) < 0x20) {
+      char esc[7];
+      snprintf(esc, sizeof(esc), "\\u%04x", static_cast<uint8_t>(c));
+      out += esc;
     } else {
       out += c;
     }
@@ -981,6 +1024,8 @@ static String exportConfigJson() {
   c["oscInPort"] = config.oscInPort;
   c["artnetEnabled"] = config.artnetEnabled;
   c["sacnEnabled"] = config.sacnEnabled;
+  c["nfcEnabled"] = config.nfcEnabled;
+  c["nfcUrl"] = config.nfcUrl;
   c["dmxInArtNetEnabled"] = config.dmxInArtNetEnabled;
   c["dmxInSacnEnabled"] = config.dmxInSacnEnabled;
   c["dmxInSourceMode"] = config.dmxInSourceMode;
@@ -1126,6 +1171,7 @@ static String exportConfigJson() {
     po["index"] = i;
     po["text"] = dmxPresetText[i];
   }
+  fixturesLooksToJson(c);
 
   String out;
   serializeJson(doc, out);
@@ -1174,6 +1220,12 @@ static bool applyConfigFromJson(const JsonObject& cfg, String& err) {
   }
   if (cfg.containsKey("artnetEnabled")) config.artnetEnabled = cfg["artnetEnabled"];
   if (cfg.containsKey("sacnEnabled")) config.sacnEnabled = cfg["sacnEnabled"];
+  if (cfg.containsKey("nfcEnabled")) config.nfcEnabled = cfg["nfcEnabled"];
+  if (cfg.containsKey("nfcUrl")) {
+    config.nfcUrl = String(cfg["nfcUrl"] | "");
+    config.nfcUrl.trim();
+    if (config.nfcUrl.length() > NFC_MAX_URL) config.nfcUrl = config.nfcUrl.substring(0, NFC_MAX_URL);
+  }
   if (cfg.containsKey("dmxInArtNetEnabled")) config.dmxInArtNetEnabled = cfg["dmxInArtNetEnabled"];
   if (cfg.containsKey("dmxInSacnEnabled")) config.dmxInSacnEnabled = cfg["dmxInSacnEnabled"];
   if (cfg.containsKey("dmxInSourceMode")) config.dmxInSourceMode = sanitizeDmxInputSourceMode(cfg["dmxInSourceMode"]);
@@ -1324,6 +1376,8 @@ static bool applyConfigFromJson(const JsonObject& cfg, String& err) {
           if (oo.containsKey("gpioMode")) out.gpioMode = static_cast<GpioOutMode>(oo["gpioMode"].as<int>());
           if (oo.containsKey("gpioPulseMs")) out.gpioPulseMs = oo["gpioPulseMs"];
           if (oo.containsKey("gpioInvert")) out.gpioInvert = oo["gpioInvert"];
+          if (out.gpioMode == GPIO_OUT_LOW) { out.gpioMode = GPIO_OUT_HIGH; out.gpioInvert = true; }
+          else if (out.gpioMode < GPIO_OUT_HIGH || out.gpioMode > GPIO_OUT_PWM) out.gpioMode = GPIO_OUT_HIGH;
           if (oo.containsKey("httpMethod")) out.httpMethod = static_cast<HttpMethod>(oo["httpMethod"].as<int>());
           if (oo.containsKey("httpUrl")) out.httpUrl = String(oo["httpUrl"].as<const char*>());
           if (oo.containsKey("httpBody")) out.httpBody = String(oo["httpBody"].as<const char*>());
@@ -1374,7 +1428,7 @@ static bool applyConfigFromJson(const JsonObject& cfg, String& err) {
       if (!isAllowedDigitalPin(s.encSwPin)) s.encSwPin = 33;
       if (!isAllowedDigitalPin(s.hcTrigPin)) s.hcTrigPin = 13;
       if (!isAllowedDigitalPin(s.hcEchoPin)) s.hcEchoPin = 16;
-      if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX) s.source = SRC_SENSORS;
+      if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX && s.source != SRC_NFC) s.source = SRC_SENSORS;
       if (s.oscInAddress.length() == 0) s.oscInAddress = "/trigger/*";
       if (s.oscInArgType > OSC_IN_ARG_STRING) s.oscInArgType = OSC_IN_ARG_ANY;
       if (s.oscInMatchMode > OSC_IN_MATCH_RANGE) s.oscInMatchMode = OSC_IN_MATCH_ANY;
@@ -1412,6 +1466,10 @@ static bool applyConfigFromJson(const JsonObject& cfg, String& err) {
       dmxPresetText[idx] = String(po["text"].as<const char*>());
       dmxPresetText[idx].trim();
     }
+  }
+  if (cfg.containsKey("dmxFixtures") || cfg.containsKey("dmxLooks") || cfg.containsKey("dmxLookOut")) {
+    fixturesLooksFromJson(cfg);
+    saveAllFixturesAndLooks();
   }
 
   if (config.mqttPort == 0) config.mqttPort = DEFAULT_MQTT_PORT;
@@ -1479,7 +1537,7 @@ static OutputMode sanitizeOutputMode(int value) {
 }
 
 static OutputTarget sanitizeOutputTarget(int value) {
-  if (value < OUT_TARGET_OSC || value > OUT_TARGET_SET_VAR) return OUT_TARGET_OSC;
+  if (value < OUT_TARGET_OSC || value > OUT_TARGET_NFC_URL) return OUT_TARGET_OSC;
   return static_cast<OutputTarget>(value);
 }
 
@@ -1489,7 +1547,7 @@ static uint8_t sanitizeDmxProtocol(int value) {
 }
 
 static uint8_t sanitizeDmxDest(int value) {
-  if (value < DMX_DEST_AUTO || value > DMX_DEST_UNICAST) return DMX_DEST_AUTO;
+  if (value < DMX_DEST_AUTO || value > DMX_DEST_DEFAULT) return DMX_DEST_AUTO;
   return static_cast<uint8_t>(value);
 }
 
@@ -1534,6 +1592,7 @@ static NetMode sanitizeNetworkMode(int value) {
 }
 
 static bool isReservedPin(int pin) {
+  if (config.nfcEnabled && (pin == NFC_SDA_PIN || pin == NFC_SCL_PIN)) return true;
   return pin == RESET_BUTTON_PIN || pin == 0 || pin == 1 || pin == 2 || pin == 3 || pin == 4 || pin == 12 || pin == 14 || pin == 15;
 }
 
@@ -1859,6 +1918,11 @@ static bool handleTimeTrigger(int index, SensorConfig& s) {
   uint32_t todayKey = static_cast<uint32_t>((tmLocal.tm_year + 1900) * 10000 +
                                             (tmLocal.tm_mon + 1) * 100 +
                                             tmLocal.tm_mday);
+  // Daily/weekly: accept a few seconds late so a brief loop stall during the
+  // exact target second does not skip the trigger for the whole day.
+  const long sinceTargetSec = (tmLocal.tm_hour * 3600L + tmLocal.tm_min * 60L + tmLocal.tm_sec) -
+                              (s.timeHour * 3600L + s.timeMinute * 60L + s.timeSecond);
+  const bool dueNow = sinceTargetSec >= 0 && sinceTargetSec < TIME_TRIGGER_GRACE_SEC;
   if (s.timeType == TIME_ONCE) {
     struct tm tmTarget = {};
     tmTarget.tm_year = s.timeYear - 1900;
@@ -1869,24 +1933,25 @@ static bool handleTimeTrigger(int index, SensorConfig& s) {
     tmTarget.tm_sec = s.timeSecond;
     tmTarget.tm_isdst = -1;
     time_t target = mktime(&tmTarget);
-    if (target > 0 && now >= target && lastTimeFireEpoch[index] < target) {
-      fire();
-      lastTimeFireEpoch[index] = target;
+    if (target > 0) {
+      if (lastTimeFireEpoch[index] == 0) {
+        // First look since boot or a trigger save (the fired marker is RAM-only).
+        // A target already in the past has either fired or been missed: never
+        // replay it, or a one-shot cue re-fires after every reboot/save.
+        lastTimeFireEpoch[index] = (now >= target) ? target : 1;
+      }
+      if (now >= target && lastTimeFireEpoch[index] < target) {
+        fire();
+        lastTimeFireEpoch[index] = target;
+      }
     }
   } else if (s.timeType == TIME_DAILY) {
-    if (tmLocal.tm_hour == s.timeHour &&
-        tmLocal.tm_min == s.timeMinute &&
-        tmLocal.tm_sec == s.timeSecond &&
-        lastTimeFireDay[index] != todayKey) {
+    if (dueNow && lastTimeFireDay[index] != todayKey) {
       fire();
       lastTimeFireDay[index] = todayKey;
     }
   } else if (s.timeType == TIME_WEEKLY) {
-    if ((s.weeklyMask & (1 << tmLocal.tm_wday)) &&
-        tmLocal.tm_hour == s.timeHour &&
-        tmLocal.tm_min == s.timeMinute &&
-        tmLocal.tm_sec == s.timeSecond &&
-        lastTimeFireDay[index] != todayKey) {
+    if ((s.weeklyMask & (1 << tmLocal.tm_wday)) && dueNow && lastTimeFireDay[index] != todayKey) {
       fire();
       lastTimeFireDay[index] = todayKey;
     }
@@ -1895,6 +1960,7 @@ static bool handleTimeTrigger(int index, SensorConfig& s) {
 }
 
 static void resetRuntimeState(bool keepOutputState = false) {
+  clearPendingOutputs(-1);
   for (int i = 0; i < MAX_TRIGGERS; i++) {
     ema[i] = -1.0f;
     if (!keepOutputState) {
@@ -1931,37 +1997,45 @@ static void resetRuntimeState(bool keepOutputState = false) {
   for (int i = 0; i < MAX_OSC_DEVICES; i++) {
     hbLastSent[i] = 0;
   }
-  for (int pin = 0; pin < 40; pin++) {
-    gpioPulseUntilByPin[pin] = 0;
-    gpioPwmChannelByPin[pin] = -1;
-    gpioPulseEndLevelByPin[pin] = 0;
+  // Output-side state (DMX streams, a running fade, PWM channel map, pending
+  // GPIO pulses) is only cleared on the first call at boot. Clearing it on a
+  // trigger save dropped held DMX looks, left pulses stuck on, and re-issued
+  // PWM channels that were still attached to other pins.
+  static bool outputStateInitialised = false;
+  if (!keepOutputState || !outputStateInitialised) {
+    outputStateInitialised = true;
+    for (int pin = 0; pin < 40; pin++) {
+      gpioPulseUntilByPin[pin] = 0;
+      gpioPwmChannelByPin[pin] = -1;
+      gpioPulseEndLevelByPin[pin] = 0;
+    }
+    for (int i = 0; i < MAX_DMX_STREAMS; i++) {
+      dmxStreams[i].used = false;
+      dmxStreams[i].protocol = DMX_PROTO_ARTNET;
+      dmxStreams[i].device = 0;
+      dmxStreams[i].universe = 1;
+      dmxStreams[i].sequence = 0;
+      memset(dmxStreams[i].data, 0, sizeof(dmxStreams[i].data));
+    }
+    dmxFadeState.active = false;
+    dmxFadeState.protocol = DMX_PROTO_ARTNET;
+    dmxFadeState.dest = DMX_DEST_AUTO;
+    dmxFadeState.device = 0;
+    dmxFadeState.startMs = 0;
+    dmxFadeState.durationMs = 0;
+    dmxFadeState.lastFrameMs = 0;
+    dmxFadeState.pointCount = 0;
+    dmxFadeState.usedUniverseCount = 0;
+    for (int u = 0; u < MAX_DMX_PRESET_UNIVERSE; u++) {
+      dmxInSource[u] = 0;
+      dmxInSeenMs[u] = 0;
+      dmxInArtSeenMs[u] = 0;
+      dmxInSacnSeenMs[u] = 0;
+      uint8_t* uni = getDmxInputUniverseBuffer(u);
+      if (uni != nullptr) memset(uni, 0, 512);
+    }
+    nextGpioPwmChannel = 0;
   }
-  for (int i = 0; i < MAX_DMX_STREAMS; i++) {
-    dmxStreams[i].used = false;
-    dmxStreams[i].protocol = DMX_PROTO_ARTNET;
-    dmxStreams[i].device = 0;
-    dmxStreams[i].universe = 1;
-    dmxStreams[i].sequence = 0;
-    memset(dmxStreams[i].data, 0, sizeof(dmxStreams[i].data));
-  }
-  dmxFadeState.active = false;
-  dmxFadeState.protocol = DMX_PROTO_ARTNET;
-  dmxFadeState.dest = DMX_DEST_AUTO;
-  dmxFadeState.device = 0;
-  dmxFadeState.startMs = 0;
-  dmxFadeState.durationMs = 0;
-  dmxFadeState.lastFrameMs = 0;
-  dmxFadeState.pointCount = 0;
-  dmxFadeState.usedUniverseCount = 0;
-  for (int u = 0; u < MAX_DMX_PRESET_UNIVERSE; u++) {
-    dmxInSource[u] = 0;
-    dmxInSeenMs[u] = 0;
-    dmxInArtSeenMs[u] = 0;
-    dmxInSacnSeenMs[u] = 0;
-    uint8_t* uni = getDmxInputUniverseBuffer(u);
-    if (uni != nullptr) memset(uni, 0, 512);
-  }
-  nextGpioPwmChannel = 0;
   lastHeartbeatSentMs = 0;
 }
 
@@ -2108,6 +2182,7 @@ static void applySensorPinModes() {
     const SensorConfig& sensor = config.sensors[i];
     if (!sensor.enabled) continue;
     if (sensor.source != SRC_SENSORS) continue;
+    if (hasPinConflict(i)) continue;   // includes pins now reserved for the NFC tag
     if (sensor.type == SENSOR_ENCODER) {
       pinMode(sensor.encClkPin, INPUT_PULLUP);
       pinMode(sensor.encDtPin, INPUT_PULLUP);
@@ -2163,7 +2238,16 @@ static void setupEncoderCounters() {
 
 static bool hasPinConflict(int index) {
   if (!config.sensors[index].enabled) return false;
-  if (config.sensors[index].source == SRC_TIME || config.sensors[index].source == SRC_OSC) return false;
+  if (config.sensors[index].source != SRC_SENSORS) return false;
+  if (config.nfcEnabled) {
+    const SensorConfig& n = config.sensors[index];
+    const int used[5] = { n.type == SENSOR_ENCODER ? n.encClkPin : (n.type == SENSOR_HCSR04 ? n.hcTrigPin : n.pin),
+                          n.type == SENSOR_ENCODER ? n.encDtPin : -1, n.type == SENSOR_ENCODER ? n.encSwPin : -1,
+                          n.type == SENSOR_HCSR04 ? n.hcEchoPin : -1, -1 };
+    for (int k = 0; k < 4; k++) {
+      if (used[k] == NFC_SDA_PIN || used[k] == NFC_SCL_PIN) return true;
+    }
+  }
   int pinsA[3];
   int countA = 0;
   const SensorConfig& a = config.sensors[index];
@@ -2235,6 +2319,8 @@ static void loadConfig() {
   if (config.oscInPort == 0) config.oscInPort = DEFAULT_OSC_IN_PORT;
   config.artnetEnabled = prefs.getBool("art_en", DEFAULT_ARTNET_ENABLED);
   config.sacnEnabled = prefs.getBool("sacn_en", DEFAULT_SACN_ENABLED);
+  config.nfcEnabled = prefs.getBool("nfc_en", false);
+  config.nfcUrl = prefs.getString("nfc_url", "");
   config.dmxInArtNetEnabled = prefs.getBool("dmi_art", DEFAULT_DMX_IN_ARTNET_ENABLED);
   config.dmxInSacnEnabled = prefs.getBool("dmi_sac", DEFAULT_DMX_IN_SACN_ENABLED);
   config.dmxInSourceMode = sanitizeDmxInputSourceMode(prefs.getInt("dmi_src", DMX_IN_SOURCE_RECENT));
@@ -2385,7 +2471,7 @@ static void loadConfig() {
     s.enabled = prefs.getBool(sensorKey(i, "en").c_str(), s.enabled);
     s.name = prefs.getString(sensorKey(i, "name").c_str(), s.name);
     s.source = static_cast<SensorSource>(prefs.getInt(sensorKey(i, "src").c_str(), s.source));
-    if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX) s.source = SRC_SENSORS;
+    if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX && s.source != SRC_NFC) s.source = SRC_SENSORS;
     s.oscInAddress = prefs.getString(sensorKey(i, "osia").c_str(), s.oscInAddress);
     s.oscInArgType = static_cast<uint8_t>(prefs.getUInt(sensorKey(i, "osit").c_str(), s.oscInArgType));
     if (s.oscInArgType > OSC_IN_ARG_STRING) s.oscInArgType = OSC_IN_ARG_ANY;
@@ -2667,6 +2753,29 @@ static void loadConfig() {
   prefs.end();
 }
 
+// Preferences writes fail silently when NVS is full, and the device then
+// boots with defaults for whatever did not fit. None of the ~200 put calls in
+// saveConfig are checked individually; instead look at what is left afterwards.
+static const size_t NVS_LOW_ENTRIES = 48;   // ~1.5 KB of headroom
+static bool configStorageFull = false;
+static bool configStorageLow = false;
+static uint32_t configStorageFreeEntries = 0;
+static uint32_t configSaveSeq = 0;
+
+static void checkConfigStorageAfterSave() {
+  // A small write that must succeed if there is any room at all.
+  bool canaryOk = prefs.putUInt("save_seq", ++configSaveSeq) > 0;
+  configStorageFreeEntries = static_cast<uint32_t>(prefs.freeEntries());
+  bool wasFull = configStorageFull;
+  configStorageFull = !canaryOk || configStorageFreeEntries == 0;
+  configStorageLow = configStorageFull || configStorageFreeEntries < NVS_LOW_ENTRIES;
+  if (configStorageFull && !wasFull) {
+    addLog("WARNING: settings storage is full. Some settings were NOT saved.");
+  } else if (configStorageLow && !configStorageFull) {
+    addLog(String("Settings storage nearly full (") + String(configStorageFreeEntries) + " entries left).");
+  }
+}
+
 static void saveConfig() {
   prefs.begin("osc", false);
   prefs.putString("hostname", config.hostname);
@@ -2675,6 +2784,9 @@ static void saveConfig() {
   prefs.putUInt("osci_port", config.oscInPort);
   prefs.putBool("art_en", config.artnetEnabled);
   prefs.putBool("sacn_en", config.sacnEnabled);
+  prefs.putBool("nfc_en", config.nfcEnabled);
+  if (config.nfcUrl.length() > 0) prefs.putString("nfc_url", config.nfcUrl);
+  else if (prefs.isKey("nfc_url")) prefs.remove("nfc_url");
   prefs.putBool("dmi_art", config.dmxInArtNetEnabled);
   prefs.putBool("dmi_sac", config.dmxInSacnEnabled);
   prefs.putUInt("dmi_src", config.dmxInSourceMode);
@@ -2801,7 +2913,7 @@ static void saveConfig() {
         prefs.putBool(sensorKey(i, "ah").c_str(), s.activeHigh);
         prefs.putBool(sensorKey(i, "pu").c_str(), s.pullup);
       }
-      if (s.type == SENSOR_BUTTON || s.type == SENSOR_BUTTON_DOUBLE || s.type == SENSOR_BUTTON_TRIPLE || s.type == SENSOR_BUTTON_LONG || s.type == SENSOR_PIR) {
+      if (s.type == SENSOR_BUTTON || s.type == SENSOR_BUTTON_DOUBLE || s.type == SENSOR_BUTTON_TRIPLE || s.type == SENSOR_BUTTON_LONG || s.type == SENSOR_PIR || s.type == SENSOR_GPIO) {
         prefs.putBool(sensorKey(i, "cd_en").c_str(), s.cooldownEnabled);
         prefs.putUInt(sensorKey(i, "cd_ms").c_str(), s.cooldownMs);
       }
@@ -2872,6 +2984,7 @@ static void saveConfig() {
         if (out.gpioMode == GPIO_OUT_PULSE) prefs.putUInt(outputKey(i, o, "gpms").c_str(), out.gpioPulseMs);
         prefs.putBool(outputKey(i, o, "ginv").c_str(), out.gpioInvert);
       }
+      if (out.target == OUT_TARGET_NFC_URL) prefs.putString(outputKey(i, o, "hu").c_str(), out.httpUrl);
       if (out.target == OUT_TARGET_HTTP) {
         prefs.putInt(outputKey(i, o, "hm").c_str(), out.httpMethod);
         prefs.putString(outputKey(i, o, "hu").c_str(), out.httpUrl);
@@ -2897,10 +3010,11 @@ static void saveConfig() {
         }
         prefs.putUInt(outputKey(i, o, "dmxu").c_str(), out.dmxUniverse);
         prefs.putString(outputKey(i, o, "dmxc").c_str(), out.dmxChannels);
+        prefs.putUInt(outputKey(i, o, "dmxfd").c_str(), out.dmxFadeMs);
         if (out.dmxDest == DMX_DEST_UNICAST) prefs.putInt(outputKey(i, o, "dev").c_str(), out.device);
         prefs.putString(outputKey(i, o, "addr").c_str(), out.oscAddress);
       }
-      if (out.target == OUT_TARGET_DMX_PRESET) {
+      if (out.target == OUT_TARGET_DMX_PRESET || out.target == OUT_TARGET_DMX_LOOK) {
         prefs.putUInt(outputKey(i, o, "dmxp").c_str(), out.dmxProtocol);
         prefs.putUInt(outputKey(i, o, "dmxd").c_str(), out.dmxDest);
         prefs.putUInt(outputKey(i, o, "dmxpr").c_str(), out.dmxPreset);
@@ -2927,6 +3041,7 @@ static void saveConfig() {
     }
   }
 
+  checkConfigStorageAfterSave();
   prefs.end();
 }
 
@@ -2977,6 +3092,10 @@ static void pollNtpSync() {
   }
 }
 
+// Survives a soft reboot (as the system clock does); garbage after power-on,
+// when the clock is not running anyway.
+RTC_NOINIT_ATTR static uint32_t appliedManualEpoch;
+
 static void applyTimeConfig() {
   if (config.timeMode == TIME_NTP) {
     setenv("TZ", config.timeZone.c_str(), 1);
@@ -2986,13 +3105,20 @@ static void applyTimeConfig() {
     ntpPending = true;
     ntpLastAttemptMs = millis();
   } else if (config.manualEpoch > 0) {
-    struct timeval tv;
-    tv.tv_sec = static_cast<time_t>(config.manualEpoch);
-    tv.tv_usec = 0;
-    settimeofday(&tv, nullptr);
     setenv("TZ", config.timeZone.c_str(), 1);
     tzset();
-    addLog("Time set manually.");
+    // manualEpoch is the moment the user last typed the time in. Only push it
+    // into the clock when it is a new value or the clock is not running;
+    // otherwise every settings save or soft reboot rolled the clock back.
+    const bool clockRunning = time(nullptr) > 1600000000;
+    if (!clockRunning || config.manualEpoch != appliedManualEpoch) {
+      struct timeval tv;
+      tv.tv_sec = static_cast<time_t>(config.manualEpoch);
+      tv.tv_usec = 0;
+      settimeofday(&tv, nullptr);
+      appliedManualEpoch = config.manualEpoch;
+      addLog("Time set manually.");
+    }
     ntpPending = false;
   }
 }
@@ -3008,12 +3134,17 @@ static void startMdns() {
 }
 
 static bool getOscTarget(uint8_t device, IPAddress& ip, uint16_t& port) {
-  if (device < MAX_OSC_DEVICES && config.oscDevices[device].enabled) {
+  if (device < MAX_OSC_DEVICES) {
+    // A selected device that is disabled or removed mutes the output. It used
+    // to fall through to the first enabled device, which sent this output's
+    // cues to a different machine.
+    if (!config.oscDevices[device].enabled) return false;
     ip = config.oscDevices[device].ip;
     port = config.oscDevices[device].port;
     if (port == 0) port = config.clientPort;
     return true;
   }
+  // No specific device selected: use the first enabled one.
   for (int i = 0; i < config.oscDeviceCount; i++) {
     int idx = config.oscDeviceOrder[i];
     if (idx < 0 || idx >= MAX_OSC_DEVICES) continue;
@@ -3223,7 +3354,7 @@ static void initSacnCid() {
 
 static int parseDmxChannels(const String& specRaw, uint16_t* channels, int maxChannels) {
   if (channels == nullptr || maxChannels <= 0) return 0;
-  bool used[513];
+  static bool used[513];
   for (int i = 0; i <= 512; i++) used[i] = false;
   int count = 0;
   String spec = specRaw;
@@ -3312,7 +3443,7 @@ static int parseDmxPresetText(const String& text, DmxFadePoint* points, int maxP
       return -1;
     }
 
-    uint16_t channels[512];
+    static uint16_t channels[512];
     int channelCount = parseDmxChannels(chStr, channels, 512);
     if (channelCount <= 0) {
       err = String("No channels in row: ") + line;
@@ -3378,7 +3509,7 @@ static void fillDmxUniverseValues(const String& text, int universe, int16_t valu
     if (!parseDmxPresetRow(line, rowUni, rowChannels, rowVal)) continue;
     if (rowUni != universe) continue;
 
-    uint16_t channels[512];
+    static uint16_t channels[512];
     int channelCount = parseDmxChannels(rowChannels, channels, 512);
     for (int i = 0; i < channelCount; i++) {
       int ch = channels[i];
@@ -3642,6 +3773,508 @@ static bool sendDmxStreamFrame(uint8_t proto, uint8_t dmxDest, uint8_t device, u
   return true;
 }
 
+// =====================================================================
+// Fixtures + Looks
+//
+// A thin layer over the fade engine. A fixture says where a light sits in
+// DMX (universe, start address, type, how many in a row). A look gives each
+// fixture a colour and intensity, or leaves it alone. Triggering a look turns
+// it into fade points and hands them to the same fader presets use.
+// =====================================================================
+const int MAX_FIXTURES = 16;
+const int MAX_LOOKS = 24;
+const int FIXTURE_NAME_LEN = 20;
+enum FixtureType : uint8_t { FX_DIMMER = 0, FX_RGB = 1, FX_RGBW = 2, FX_DIM_RGB = 3, FX_TYPE_COUNT = 4 };
+
+// Both structs are written to NVS as raw blobs: fixed-size and POD only.
+struct DmxFixture {
+  uint8_t used;
+  uint8_t type;
+  uint16_t universe;   // 1..MAX_DMX_PRESET_UNIVERSE
+  uint16_t address;    // 1..512, first channel
+  uint16_t count;      // identical units in a row (e.g. pixels of a strip)
+  char name[FIXTURE_NAME_LEN];
+};
+struct DmxLookEntry {
+  uint8_t mode;        // 0 = leave this fixture alone, 1 = set it
+  uint8_t r, g, b, w, dim;
+};
+struct DmxLook {
+  uint8_t used;
+  char name[FIXTURE_NAME_LEN];
+  DmxLookEntry e[MAX_FIXTURES];
+};
+static const char* const DMXFX_NAMESPACE = "dmxfx";
+static DmxFixture dmxFixtures[MAX_FIXTURES];
+// Static RAM (.bss) is nearly full on this build, so the look table is
+// allocated once at boot and never freed. Null until loadFixturesAndLooks().
+static DmxLook* dmxLooks = nullptr;
+// Where looks are sent unless a trigger output overrides it.
+struct DmxLookOutput { uint8_t proto, dest, device; };
+static DmxLookOutput dmxLookOut = { DMX_PROTO_SACN, DMX_DEST_AUTO, 0 };
+static void sanitizeLookOut() {
+  dmxLookOut.proto = sanitizeDmxProtocol(dmxLookOut.proto);
+  dmxLookOut.dest = (dmxLookOut.dest == DMX_DEST_UNICAST) ? DMX_DEST_UNICAST : DMX_DEST_AUTO;
+  if (dmxLookOut.device >= MAX_OSC_DEVICES) dmxLookOut.device = 0;
+}
+static void saveLookOut() {
+  Preferences p;
+  if (!p.begin(DMXFX_NAMESPACE, false)) return;
+  p.putBytes("out", &dmxLookOut, sizeof(dmxLookOut));
+  p.end();
+}
+// One bit per channel for universes 1..MAX_DMX_PRESET_UNIVERSE. Shared by the
+// preset and look fade set-up, which never run at the same time.
+static uint8_t dmxChannelMask[MAX_DMX_PRESET_UNIVERSE][64];
+
+static int fixtureFootprint(uint8_t type) {
+  switch (type) {
+    case FX_DIMMER: return 1;
+    case FX_RGB: return 3;
+    case FX_RGBW: return 4;
+    case FX_DIM_RGB: return 4;
+    default: return 1;
+  }
+}
+
+static void sanitizeFixture(DmxFixture& fx) {
+  fx.used = fx.used ? 1 : 0;
+  if (fx.type >= FX_TYPE_COUNT) fx.type = FX_RGB;
+  if (fx.universe < 1) fx.universe = 1;
+  if (fx.universe > MAX_DMX_PRESET_UNIVERSE) fx.universe = MAX_DMX_PRESET_UNIVERSE;
+  if (fx.address < 1) fx.address = 1;
+  if (fx.address > 512) fx.address = 512;
+  if (fx.count < 1) fx.count = 1;
+  // Keep the whole fixture inside its universe.
+  int maxCount = (512 - static_cast<int>(fx.address) + 1) / fixtureFootprint(fx.type);
+  if (maxCount < 1) maxCount = 1;
+  if (fx.count > maxCount) fx.count = static_cast<uint16_t>(maxCount);
+  fx.name[FIXTURE_NAME_LEN - 1] = '\0';
+}
+
+static void saveFixtures() {
+  Preferences p;
+  if (!p.begin(DMXFX_NAMESPACE, false)) return;
+  if (p.putBytes("fx", dmxFixtures, sizeof(dmxFixtures)) == 0) {
+    addLog("WARNING: fixtures were NOT saved (storage full).");
+  }
+  p.end();
+}
+
+static void saveLook(int index) {
+  if (index < 0 || index >= MAX_LOOKS || dmxLooks == nullptr) return;
+  Preferences p;
+  if (!p.begin(DMXFX_NAMESPACE, false)) return;
+  char key[8];
+  snprintf(key, sizeof(key), "lk%d", index);
+  if (dmxLooks[index].used) {
+    if (p.putBytes(key, &dmxLooks[index], sizeof(DmxLook)) == 0) {
+      addLog("WARNING: look was NOT saved (storage full).");
+    }
+  } else if (p.isKey(key)) {
+    p.remove(key);
+  }
+  p.end();
+}
+
+static void saveAllFixturesAndLooks() {
+  saveFixtures();
+  saveLookOut();
+  for (int i = 0; i < MAX_LOOKS; i++) saveLook(i);
+}
+
+static void loadFixturesAndLooks() {
+  memset(dmxFixtures, 0, sizeof(dmxFixtures));
+  if (dmxLooks == nullptr) dmxLooks = static_cast<DmxLook*>(malloc(sizeof(DmxLook) * MAX_LOOKS));
+  if (dmxLooks == nullptr) {
+    addLog("DMX looks unavailable: out of memory.");
+    return;
+  }
+  memset(dmxLooks, 0, sizeof(DmxLook) * MAX_LOOKS);
+  Preferences p;
+  if (!p.begin(DMXFX_NAMESPACE, true)) return;   // namespace not created yet
+  if (p.getBytesLength("fx") == sizeof(dmxFixtures)) p.getBytes("fx", dmxFixtures, sizeof(dmxFixtures));
+  if (p.getBytesLength("out") == sizeof(dmxLookOut)) p.getBytes("out", &dmxLookOut, sizeof(dmxLookOut));
+  sanitizeLookOut();
+  for (int i = 0; i < MAX_LOOKS; i++) {
+    char key[8];
+    snprintf(key, sizeof(key), "lk%d", i);
+    if (p.getBytesLength(key) == sizeof(DmxLook)) p.getBytes(key, &dmxLooks[i], sizeof(DmxLook));
+    dmxLooks[i].used = dmxLooks[i].used ? 1 : 0;
+    dmxLooks[i].name[FIXTURE_NAME_LEN - 1] = '\0';
+  }
+  p.end();
+  for (int i = 0; i < MAX_FIXTURES; i++) {
+    if (dmxFixtures[i].used) sanitizeFixture(dmxFixtures[i]);
+  }
+}
+
+static void clearFixturesAndLooksStorage() {
+  Preferences p;
+  if (p.begin(DMXFX_NAMESPACE, false)) {
+    p.clear();
+    p.end();
+  }
+  memset(dmxFixtures, 0, sizeof(dmxFixtures));
+  if (dmxLooks != nullptr) memset(dmxLooks, 0, sizeof(DmxLook) * MAX_LOOKS);
+  dmxLookOut = { DMX_PROTO_SACN, DMX_DEST_AUTO, 0 };
+}
+
+static void fixturesLooksToJson(JsonObject root) {
+  JsonObject lo = root.createNestedObject("dmxLookOut");
+  lo["p"] = dmxLookOut.proto;
+  lo["d"] = dmxLookOut.dest;
+  lo["dev"] = dmxLookOut.device;
+  JsonArray fxs = root.createNestedArray("dmxFixtures");
+  for (int i = 0; i < MAX_FIXTURES; i++) {
+    const DmxFixture& fx = dmxFixtures[i];
+    if (!fx.used) continue;
+    JsonObject o = fxs.createNestedObject();
+    o["i"] = i;
+    o["name"] = fx.name;
+    o["type"] = fx.type;
+    o["universe"] = fx.universe;
+    o["address"] = fx.address;
+    o["count"] = fx.count;
+  }
+  JsonArray lks = root.createNestedArray("dmxLooks");
+  for (int i = 0; dmxLooks != nullptr && i < MAX_LOOKS; i++) {
+    const DmxLook& lk = dmxLooks[i];
+    if (!lk.used) continue;
+    JsonObject o = lks.createNestedObject();
+    o["i"] = i;
+    o["name"] = lk.name;
+    JsonArray es = o.createNestedArray("e");
+    for (int f = 0; f < MAX_FIXTURES; f++) {
+      if (!dmxFixtures[f].used) continue;
+      const DmxLookEntry& e = lk.e[f];
+      JsonArray row = es.createNestedArray();   // [fixture, mode, r, g, b, w, dim]
+      row.add(f); row.add(e.mode); row.add(e.r); row.add(e.g); row.add(e.b); row.add(e.w); row.add(e.dim);
+    }
+  }
+}
+
+static void lookEntriesFromJson(JsonArray es, DmxLook& lk) {
+  memset(lk.e, 0, sizeof(lk.e));
+  if (es.isNull()) return;
+  for (JsonArray row : es) {
+    if (row.isNull() || row.size() < 7) continue;
+    int f = row[0] | -1;
+    if (f < 0 || f >= MAX_FIXTURES) continue;
+    DmxLookEntry& e = lk.e[f];
+    e.mode = (row[1].as<int>() != 0) ? 1 : 0;
+    e.r = static_cast<uint8_t>(constrain(row[2].as<int>(), 0, 255));
+    e.g = static_cast<uint8_t>(constrain(row[3].as<int>(), 0, 255));
+    e.b = static_cast<uint8_t>(constrain(row[4].as<int>(), 0, 255));
+    e.w = static_cast<uint8_t>(constrain(row[5].as<int>(), 0, 255));
+    e.dim = static_cast<uint8_t>(constrain(row[6].as<int>(), 0, 255));
+  }
+}
+
+static void fixturesFromJson(JsonArray fxs) {
+  for (int i = 0; i < MAX_FIXTURES; i++) dmxFixtures[i].used = 0;
+  if (fxs.isNull()) return;
+  for (JsonObject o : fxs) {
+    int i = o["i"] | -1;
+    if (i < 0 || i >= MAX_FIXTURES) continue;
+    DmxFixture& fx = dmxFixtures[i];
+    memset(&fx, 0, sizeof(fx));
+    fx.used = 1;
+    strlcpy(fx.name, o["name"] | "", FIXTURE_NAME_LEN);
+    fx.type = static_cast<uint8_t>(constrain(o["type"] | static_cast<int>(FX_RGB), 0, 255));
+    fx.universe = static_cast<uint16_t>(constrain(o["universe"] | 1, 0, 65535));
+    fx.address = static_cast<uint16_t>(constrain(o["address"] | 1, 0, 65535));
+    fx.count = static_cast<uint16_t>(constrain(o["count"] | 1, 0, 65535));
+    sanitizeFixture(fx);
+  }
+}
+
+static void lookOutFromJson(JsonObject lo) {
+  if (lo.isNull()) return;
+  dmxLookOut.proto = static_cast<uint8_t>(constrain(lo["p"] | static_cast<int>(dmxLookOut.proto), 0, 255));
+  dmxLookOut.dest = static_cast<uint8_t>(constrain(lo["d"] | static_cast<int>(dmxLookOut.dest), 0, 255));
+  dmxLookOut.device = static_cast<uint8_t>(constrain(lo["dev"] | static_cast<int>(dmxLookOut.device), 0, 255));
+  sanitizeLookOut();
+}
+
+static void fixturesLooksFromJson(JsonObject root) {
+  lookOutFromJson(root["dmxLookOut"].as<JsonObject>());
+  if (root.containsKey("dmxFixtures")) fixturesFromJson(root["dmxFixtures"].as<JsonArray>());
+  if (root.containsKey("dmxLooks") && dmxLooks != nullptr) {
+    for (int i = 0; i < MAX_LOOKS; i++) dmxLooks[i].used = 0;
+    for (JsonObject o : root["dmxLooks"].as<JsonArray>()) {
+      int i = o["i"] | -1;
+      if (i < 0 || i >= MAX_LOOKS) continue;
+      DmxLook& lk = dmxLooks[i];
+      memset(&lk, 0, sizeof(lk));
+      lk.used = 1;
+      strlcpy(lk.name, o["name"] | "", FIXTURE_NAME_LEN);
+      lookEntriesFromJson(o["e"].as<JsonArray>(), lk);
+    }
+  }
+}
+
+// Turn a look into absolute channel targets. Returns the number of points.
+static int buildLookPoints(const DmxLook& look, float master, DmxFadePoint* pts, int maxPts) {
+  int n = 0;
+  if (master < 0.0f) master = 0.0f;
+  if (master > 1.0f) master = 1.0f;
+  for (int f = 0; f < MAX_FIXTURES; f++) {
+    const DmxFixture& fx = dmxFixtures[f];
+    const DmxLookEntry& e = look.e[f];
+    if (!fx.used || e.mode == 0) continue;
+    const float dim = (static_cast<float>(e.dim) / 255.0f) * master;
+    auto scaled = [&](uint8_t v) { return static_cast<uint8_t>(lroundf(static_cast<float>(v) * dim)); };
+    uint8_t vals[4] = {0, 0, 0, 0};
+    const int fp = fixtureFootprint(fx.type);
+    switch (fx.type) {
+      case FX_DIMMER: vals[0] = scaled(255); break;
+      case FX_RGB: vals[0] = scaled(e.r); vals[1] = scaled(e.g); vals[2] = scaled(e.b); break;
+      case FX_RGBW: vals[0] = scaled(e.r); vals[1] = scaled(e.g); vals[2] = scaled(e.b); vals[3] = scaled(e.w); break;
+      case FX_DIM_RGB: vals[0] = scaled(255); vals[1] = e.r; vals[2] = e.g; vals[3] = e.b; break;
+      default: break;
+    }
+    for (int u = 0; u < fx.count; u++) {
+      for (int k = 0; k < fp; k++) {
+        int ch = static_cast<int>(fx.address) + u * fp + k;
+        if (ch > 512) break;
+        if (n >= maxPts) return n;
+        pts[n].universe = fx.universe;
+        pts[n].channel = static_cast<uint16_t>(ch);
+        pts[n].fromValue = 0;
+        pts[n].toValue = vals[k];
+        n++;
+      }
+    }
+  }
+  return n;
+}
+
+// Start fading a look in without touching any channel it does not name.
+// Unlike a preset (which replaces everything), a look only moves its own
+// fixtures. A fade already running to the same destination keeps going for the
+// channels this look does not claim.
+// With `raw` set, the targets are that point list instead of the look.
+static bool outputLook(const DmxLook& look, uint8_t proto, uint8_t dmxDest, uint8_t device, float master, uint32_t fadeMs,
+                       const DmxFadePoint* raw = nullptr, int rawCount = 0) {
+  if (proto == DMX_PROTO_ARTNET && !config.artnetEnabled) return false;
+  if (proto == DMX_PROTO_SACN && !config.sacnEnabled) return false;
+  const uint8_t streamDevice = (dmxDest == DMX_DEST_UNICAST) ? device : 255;
+
+  // Which channels does this look claim?
+  bool any = false;
+  memset(dmxChannelMask, 0, sizeof(dmxChannelMask));
+  for (int i = 0; raw != nullptr && i < rawCount; i++) {
+    if (raw[i].universe < 1 || raw[i].universe > MAX_DMX_PRESET_UNIVERSE || raw[i].channel < 1 || raw[i].channel > 512) continue;
+    int c = raw[i].channel - 1;
+    dmxChannelMask[raw[i].universe - 1][c >> 3] |= static_cast<uint8_t>(1 << (c & 7));
+    any = true;
+  }
+  for (int f = 0; raw == nullptr && f < MAX_FIXTURES; f++) {
+    const DmxFixture& fx = dmxFixtures[f];
+    if (!fx.used || look.e[f].mode == 0) continue;
+    if (fx.universe < 1 || fx.universe > MAX_DMX_PRESET_UNIVERSE) continue;
+    int last = static_cast<int>(fx.address) + static_cast<int>(fx.count) * fixtureFootprint(fx.type) - 1;
+    if (last > 512) last = 512;
+    for (int ch = fx.address; ch <= last; ch++) {
+      int c = ch - 1;
+      dmxChannelMask[fx.universe - 1][c >> 3] |= static_cast<uint8_t>(1 << (c & 7));
+      any = true;
+    }
+  }
+  if (!any) return false;
+
+  // Keep the unfinished part of a running fade (compacted in place).
+  int total = 0;
+  if (dmxFadeState.active) {
+    const bool sameDest = dmxFadeState.protocol == proto && dmxFadeState.dest == dmxDest && dmxFadeState.device == device;
+    if (sameDest) {
+      for (int i = 0; i < dmxFadeState.pointCount; i++) {
+        DmxFadePoint p = dmxFadeState.points[i];
+        if (p.universe < 1 || p.universe > MAX_DMX_PRESET_UNIVERSE || p.channel < 1 || p.channel > 512) continue;
+        int c = p.channel - 1;
+        if (dmxChannelMask[p.universe - 1][c >> 3] & static_cast<uint8_t>(1 << (c & 7))) continue;
+        DmxStreamState* stream = getDmxStream(proto, streamDevice, p.universe);
+        if (stream == nullptr) continue;
+        uint8_t current = stream->data[c];
+        if (current == p.toValue) continue;
+        p.fromValue = current;
+        dmxFadeState.points[total++] = p;
+      }
+    } else {
+      // Only one fade can run at a time: finish the other destination's now.
+      dmxFadeState.durationMs = 0;
+      tickDmxPresetFade();
+    }
+  }
+
+  // Append this look's targets after the kept points.
+  int added = 0;
+  if (raw != nullptr) {
+    for (int i = 0; i < rawCount && total + added < MAX_DMX_PRESET_POINTS; i++) {
+      if (raw[i].universe < 1 || raw[i].universe > MAX_DMX_PRESET_UNIVERSE || raw[i].channel < 1 || raw[i].channel > 512) continue;
+      dmxFadeState.points[total + added++] = raw[i];
+    }
+  } else {
+    added = buildLookPoints(look, master, dmxFadeState.points + total, MAX_DMX_PRESET_POINTS - total);
+  }
+  int end = total;
+  for (int i = 0; i < added; i++) {
+    DmxFadePoint p = dmxFadeState.points[total + i];
+    DmxStreamState* stream = getDmxStream(proto, streamDevice, p.universe);
+    if (stream == nullptr) {
+      addLog("DMX look failed: stream capacity reached.");
+      break;
+    }
+    p.fromValue = stream->data[p.channel - 1];
+    dmxFadeState.points[end++] = p;
+  }
+  total = end;
+  if (total == 0) {
+    dmxFadeState.active = false;
+    return false;
+  }
+
+  dmxFadeState.active = true;
+  dmxFadeState.protocol = proto;
+  dmxFadeState.dest = dmxDest;
+  dmxFadeState.device = device;
+  dmxFadeState.startMs = millis();
+  dmxFadeState.durationMs = fadeMs;
+  dmxFadeState.lastFrameMs = 0;
+  dmxFadeState.pointCount = static_cast<uint16_t>(total);
+  dmxFadeState.usedUniverseCount = 0;
+  for (int i = 0; i < total; i++) {
+    uint16_t universe = dmxFadeState.points[i].universe;
+    bool have = false;
+    for (int u = 0; u < dmxFadeState.usedUniverseCount; u++) {
+      if (dmxFadeState.usedUniverses[u] == universe) { have = true; break; }
+    }
+    if (!have && dmxFadeState.usedUniverseCount < MAX_DMX_PRESET_UNIVERSE) {
+      dmxFadeState.usedUniverses[dmxFadeState.usedUniverseCount++] = universe;
+    }
+  }
+  tickDmxPresetFade();
+  return true;
+}
+
+static void resolveLookOutput(const SensorConfig::OutputConfig& out, uint8_t& proto, uint8_t& dmxDest, uint8_t& device) {
+  if (out.dmxDest == DMX_DEST_DEFAULT) {
+    proto = dmxLookOut.proto;
+    dmxDest = dmxLookOut.dest;
+    device = dmxLookOut.device;
+  } else {
+    proto = sanitizeDmxProtocol(out.dmxProtocol);
+    dmxDest = (out.dmxDest == DMX_DEST_UNICAST) ? DMX_DEST_UNICAST : DMX_DEST_AUTO;
+    device = out.device;
+  }
+}
+
+static bool triggerDmxLook(const SensorConfig::OutputConfig& out, float master, bool quiet) {
+  int index = static_cast<int>(out.dmxPreset) - 1;
+  if (dmxLooks == nullptr || index < 0 || index >= MAX_LOOKS || !dmxLooks[index].used) {
+    if (!quiet) addLog(String("DMX look ") + String(index + 1) + " does not exist.");
+    return false;
+  }
+  uint8_t proto, dmxDest, device;
+  resolveLookOutput(out, proto, dmxDest, device);
+  // A fader drives the level directly; fading each step would only add lag.
+  const uint32_t fadeMs = quiet ? 0 : sanitizeDmxFadeMs(out.dmxFadeMs);
+  bool ok = outputLook(dmxLooks[index], proto, dmxDest, device, master, fadeMs);
+  if (!quiet) {
+    addLog(String("DMX look '") + dmxLooks[index].name + (ok ? "' fade " : "' NOT sent, fade ") + String(fadeMs) + "ms");
+  }
+  return ok;
+}
+
+// What a look output does after the press. Stored in the output's outMode,
+// which a look does not otherwise use.
+enum LookReleaseMode : uint8_t { LOOK_STAY = 0, LOOK_HOLD = 1, LOOK_TOGGLE = 2 };
+
+// "Hold" remembers what the look's channels were showing, to go back to on
+// release. A few can be held at once; each list lives on the heap only while
+// its button is down.
+struct LookHold {
+  int8_t trigger;
+  int8_t output;
+  uint8_t proto, dest, device;
+  uint16_t count;
+  DmxFadePoint* pts;
+};
+const int MAX_LOOK_HOLDS = 4;
+static LookHold lookHolds[MAX_LOOK_HOLDS] = {};
+static uint8_t lookToggleBits[MAX_TRIGGERS] = {};
+
+static LookHold* findLookHold(int triggerIndex, int outputIndex) {
+  for (int i = 0; i < MAX_LOOK_HOLDS; i++) {
+    if (lookHolds[i].pts != nullptr && lookHolds[i].trigger == triggerIndex && lookHolds[i].output == outputIndex) return &lookHolds[i];
+  }
+  return nullptr;
+}
+
+static void fireDmxLook(int triggerIndex, int outputIndex, const SensorConfig::OutputConfig& out, bool pressed) {
+  const bool indexed = triggerIndex >= 0 && triggerIndex < MAX_TRIGGERS && outputIndex >= 0 && outputIndex < MAX_OUTPUTS_PER_TRIGGER;
+  const uint8_t mode = indexed ? static_cast<uint8_t>(out.outMode) : LOOK_STAY;
+
+  if (mode == LOOK_TOGGLE) {
+    if (!pressed) return;
+    const uint8_t bit = static_cast<uint8_t>(1 << outputIndex);
+    lookToggleBits[triggerIndex] ^= bit;
+    triggerDmxLook(out, (lookToggleBits[triggerIndex] & bit) ? 1.0f : 0.0f, false);
+    return;
+  }
+
+  if (mode == LOOK_HOLD) {
+    LookHold* hold = findLookHold(triggerIndex, outputIndex);
+    if (!pressed) {
+      if (hold == nullptr) return;
+      static const DmxLook noLook = {};
+      outputLook(noLook, hold->proto, hold->dest, hold->device, 1.0f, sanitizeDmxFadeMs(out.dmxFadeMs), hold->pts, hold->count);
+      free(hold->pts);
+      hold->pts = nullptr;
+      addLog("DMX look released: back to previous state.");
+      return;
+    }
+    int index = static_cast<int>(out.dmxPreset) - 1;
+    // Already held (the release was missed): keep the older, true "before".
+    if (hold == nullptr && dmxLooks != nullptr && index >= 0 && index < MAX_LOOKS && dmxLooks[index].used) {
+      for (int i = 0; i < MAX_LOOK_HOLDS && hold == nullptr; i++) {
+        if (lookHolds[i].pts == nullptr) hold = &lookHolds[i];
+      }
+      if (hold != nullptr) {
+        uint8_t proto, dmxDest, device;
+        resolveLookOutput(out, proto, dmxDest, device);
+        const uint8_t streamDevice = (dmxDest == DMX_DEST_UNICAST) ? device : 255;
+        int n = 0;
+        for (int f = 0; f < MAX_FIXTURES; f++) {
+          if (dmxFixtures[f].used && dmxLooks[index].e[f].mode != 0) n += dmxFixtures[f].count * fixtureFootprint(dmxFixtures[f].type);
+        }
+        if (n > MAX_DMX_PRESET_POINTS) n = MAX_DMX_PRESET_POINTS;
+        DmxFadePoint* pts = n > 0 ? static_cast<DmxFadePoint*>(malloc(sizeof(DmxFadePoint) * n)) : nullptr;
+        if (pts != nullptr) {
+          n = buildLookPoints(dmxLooks[index], 1.0f, pts, n);
+          for (int i = 0; i < n; i++) {
+            DmxStreamState* stream = getDmxStream(proto, streamDevice, pts[i].universe);
+            pts[i].toValue = stream ? stream->data[pts[i].channel - 1] : 0;
+            pts[i].fromValue = 0;
+          }
+          hold->trigger = static_cast<int8_t>(triggerIndex);
+          hold->output = static_cast<int8_t>(outputIndex);
+          hold->proto = proto;
+          hold->dest = dmxDest;
+          hold->device = device;
+          hold->count = static_cast<uint16_t>(n);
+          hold->pts = pts;
+        }
+      }
+    }
+    triggerDmxLook(out, 1.0f, false);
+    return;
+  }
+
+  if (pressed) triggerDmxLook(out, 1.0f, false);
+}
+
 static bool triggerDmxPreset(const SensorConfig::OutputConfig& out) {
   uint8_t proto = sanitizeDmxProtocol(out.dmxProtocol);
   if (proto == DMX_PROTO_ARTNET && !config.artnetEnabled) return false;
@@ -3667,8 +4300,8 @@ static bool triggerDmxPreset(const SensorConfig::OutputConfig& out) {
   uint8_t dmxDest = sanitizeDmxDest(out.dmxDest);
   uint8_t streamDevice = (dmxDest == DMX_DEST_UNICAST) ? out.device : 255;
   const int DMX_CHANNEL_BYTES = 64; // 512 bits
-  uint8_t targeted[MAX_DMX_PRESET_UNIVERSE][DMX_CHANNEL_BYTES];
-  memset(targeted, 0, sizeof(targeted));
+  uint8_t (*targeted)[DMX_CHANNEL_BYTES] = dmxChannelMask;
+  memset(dmxChannelMask, 0, sizeof(dmxChannelMask));
   auto setTargeted = [&](uint16_t universe, uint16_t channel) {
     if (universe < 1 || universe > MAX_DMX_PRESET_UNIVERSE) return;
     if (channel < 1 || channel > 512) return;
@@ -3805,16 +4438,23 @@ static void tickDmxPresetFade() {
 // Keep-alive: sACN receivers drop output after ~2.5s without data and many
 // Art-Net nodes behave the same, so a single frame per trigger event is not
 // enough — re-emit every active universe once a second. An active fade
-// already streams at ~30fps, so the keep-alive stays quiet during fades.
+// already streams its own universes at ~30fps, so those are skipped; every
+// other universe still needs the keep-alive or it times out during the fade.
 static uint32_t dmxKeepAliveLastMs = 0;
 static void tickDmxKeepAlive() {
   uint32_t now = millis();
-  if (dmxFadeState.active) { dmxKeepAliveLastMs = now; return; }
   if (now - dmxKeepAliveLastMs < 1000) return;
   dmxKeepAliveLastMs = now;
   for (int i = 0; i < MAX_DMX_STREAMS; i++) {
     DmxStreamState& st = dmxStreams[i];
     if (!st.used) continue;
+    if (dmxFadeState.active && st.protocol == dmxFadeState.protocol) {
+      bool fading = false;
+      for (int u = 0; u < dmxFadeState.usedUniverseCount; u++) {
+        if (dmxFadeState.usedUniverses[u] == st.universe) { fading = true; break; }
+      }
+      if (fading) continue;
+    }
     if (st.protocol == DMX_PROTO_ARTNET && !config.artnetEnabled) continue;
     if (st.protocol == DMX_PROTO_SACN && !config.sacnEnabled) continue;
     uint8_t dest = (st.device == 255) ? DMX_DEST_AUTO : DMX_DEST_UNICAST;
@@ -4031,6 +4671,11 @@ static void configureMqttClient() {
   mqttClient.setServer(config.mqttHost.c_str(), port);
 }
 
+static const uint32_t MQTT_RETRY_MIN_MS = 3000;
+static const uint32_t MQTT_RETRY_MAX_MS = 60000;
+static const uint16_t MQTT_SOCKET_TIMEOUT_S = 3;
+static uint32_t mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
+
 static bool ensureMqttConnected() {
   if (!config.mqttEnabled) return false;
   String brokerLabel = "";
@@ -4055,8 +4700,9 @@ static bool ensureMqttConnected() {
   }
   if (mqttClient.connected()) return true;
   unsigned long now = millis();
-  if (now - mqttLastConnectAttemptMs < 3000) return false;
+  if (now - mqttLastConnectAttemptMs < mqttRetryDelayMs) return false;
   mqttLastConnectAttemptMs = now;
+  mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
   String clientId = config.mqttClientId;
   clientId.trim();
   if (clientId.length() == 0) clientId = defaultMqttClientId();
@@ -4068,8 +4714,13 @@ static bool ensureMqttConnected() {
   }
   if (ok) {
     addLog(String("MQTT connected to ") + brokerLabel + ":" + String(brokerPort));
+    mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
   } else {
-    addLog(String("MQTT connect failed (state ") + String(mqttClient.state()) + ")");
+    // connect() blocks the loop, so back off while the broker stays down
+    // instead of stalling inputs and DMX every 3 s.
+    addLog(String("MQTT connect failed (state ") + String(mqttClient.state()) +
+           "), retry in " + String(mqttRetryDelayMs / 1000) + "s");
+    mqttRetryDelayMs = (mqttRetryDelayMs >= MQTT_RETRY_MAX_MS / 2) ? MQTT_RETRY_MAX_MS : mqttRetryDelayMs * 2;
   }
   return ok;
 }
@@ -4107,6 +4758,9 @@ static void sendMqttOutput(const SensorConfig::OutputConfig& out, float norm, co
   sendMqttMessage(topic, payload, out.mqttRetain);
 }
 
+static const int32_t HTTP_OUT_CONNECT_TIMEOUT_MS = 1500;
+static const uint16_t HTTP_OUT_READ_TIMEOUT_MS = 2000;
+
 static void sendHttpRequest(const SensorConfig::OutputConfig& out, float norm) {
   if (out.httpUrl.length() == 0) return;
   String value = buildHttpValue(out, norm);
@@ -4130,6 +4784,11 @@ static void sendHttpRequest(const SensorConfig::OutputConfig& out, float norm) {
     addLog("HTTP begin failed");
     return;
   }
+  // This runs on the loop task: keep an unreachable target from stalling
+  // inputs and DMX for the library's default ~5 s connect + 5 s read.
+  http.setConnectTimeout(HTTP_OUT_CONNECT_TIMEOUT_MS);
+  http.setTimeout(HTTP_OUT_READ_TIMEOUT_MS);
+  http.setReuse(false);
   int code = -1;
   if (out.httpMethod == HTTPM_POST) {
     http.addHeader("Content-Type", "text/plain");
@@ -4388,6 +5047,28 @@ static void sendOutputNow(const SensorConfig& sensor, const SensorConfig::Output
     triggerDmxPreset(out);
     return;
   }
+  if (out.target == OUT_TARGET_NFC_URL) {
+    if (norm >= 0.5f) {
+      if (config.nfcEnabled) nfcSetUrl(out.httpUrl);
+      else addLog("Set NFC URL skipped: NFC is off in Settings.");
+    }
+    return;
+  }
+  if (out.target == OUT_TARGET_DMX_LOOK) {
+    // Time, OSC-In, DMX-In, Fire and delayed outputs land here; the input
+    // level (1.0 for plain triggers) is the look's master intensity.
+    if (out.outMode != OUT_INT && sensor.type != SENSOR_ANALOG && sensor.type != SENSOR_HCSR04) {
+      int triggerIndex = -1;
+      for (int i = 0; i < MAX_TRIGGERS; i++) {
+        if (&config.sensors[i] == &sensor) { triggerIndex = i; break; }
+      }
+      fireDmxLook(triggerIndex, static_cast<int>(&out - &sensor.outputs[0]), out, norm >= 0.5f);
+      return;
+    }
+    float master = norm < 0.0f ? 0.0f : (norm > 1.0f ? 1.0f : norm);
+    triggerDmxLook(out, master, false);
+    return;
+  }
   IPAddress ip;
   uint16_t port;
   if (!getOscTarget(out.device, ip, port)) return;
@@ -4439,7 +5120,21 @@ static void queueOrSendOutput(const SensorConfig& sensor, const SensorConfig::Ou
       return;
     }
   }
-  // Queue full, fire immediately
+  // Queue full. If this output already has entries waiting (a fader with
+  // Prewait), overwrite its newest one so the final value is the last to go
+  // out. Sending now instead would let older queued values land after it.
+  int newest = -1;
+  uint32_t nowMs = millis();
+  for (int i = 0; i < MAX_PENDING_OUTPUTS; i++) {
+    if (pendingOutputs[i].sensorIndex != sIdx || pendingOutputs[i].outputIndex != oIdx) continue;
+    if (newest < 0 || static_cast<int32_t>(pendingOutputs[i].fireAtMs - pendingOutputs[newest].fireAtMs) > 0) newest = i;
+  }
+  if (newest >= 0) {
+    pendingOutputs[newest].fireAtMs = nowMs + out.delayMs;
+    pendingOutputs[newest].norm = norm;
+    pendingOutputs[newest].addr = addr;
+    return;
+  }
   sendOutputNow(sensor, out, addr, norm);
 }
 
@@ -4449,6 +5144,10 @@ static void tickPendingOutputs() {
     if (pendingOutputs[i].active && static_cast<int32_t>(now - pendingOutputs[i].fireAtMs) >= 0) {
       pendingOutputs[i].active = false;
       const SensorConfig& s = config.sensors[pendingOutputs[i].sensorIndex];
+      if (!s.enabled || pendingOutputs[i].outputIndex >= s.outputCount) {
+        pendingOutputs[i].addr = "";
+        continue;
+      }
       const SensorConfig::OutputConfig& out = s.outputs[pendingOutputs[i].outputIndex];
       const String& addr = pendingOutputs[i].addr.length() > 0 ? pendingOutputs[i].addr : out.oscAddress;
       sendOutputNow(s, out, addr, pendingOutputs[i].norm);
@@ -4531,6 +5230,11 @@ static bool decodeSacnDmxPacket(const uint8_t* data, size_t len, uint16_t& unive
   if (data[0] != 0x00 || data[1] != 0x10) return false;
   if (memcmp(data + 4, kAcnPreamble, sizeof(kAcnPreamble)) != 0) return false;
   if (data[117] != 0x02) return false; // DMP set property message
+  // Options: bit 7 = Preview_Data (not for live output), bit 6 = Stream_Terminated.
+  if (data[112] & 0xC0) return false;
+  // Only start code 0x00 carries levels. Consoles also send 0xDD per-address
+  // priority packets on the same universe, which were being read as levels.
+  if (data[125] != 0x00) return false;
 
   uint16_t propValCount = (static_cast<uint16_t>(data[123]) << 8) | static_cast<uint16_t>(data[124]);
   if (propValCount < 1) return false;
@@ -4805,8 +5509,11 @@ static void processOscInput() {
           else if (msg.argType == OSC_IN_ARG_STRING) argText = msg.stringValue;
         }
         addLog(String("OSC In ") + msg.address + (msg.hasArg ? (" " + argText) : ""));
+        if (config.nfcEnabled && msg.address == "/stagemod/nfc/url" && msg.hasArg && msg.argType == OSC_IN_ARG_STRING) {
+          nfcSetUrl(msg.stringValue);
+        }
 
-        bool anyMatched = false;
+        bool anyMatched = config.nfcEnabled && msg.address == "/stagemod/nfc/url";
         for (int i = 0; i < MAX_TRIGGERS; i++) {
           const SensorConfig& s = config.sensors[i];
           if (!s.enabled || s.source != SRC_OSC) continue;
@@ -4897,6 +5604,235 @@ static int getDmxInChannelValue(uint16_t universeOneBased, uint16_t channel) {
   return uni[channel - 1];
 }
 
+// =====================================================================
+// NFC tag (ST25DV, I2C). The tag holds one URL that phones open on tap.
+// StageMod can rewrite that URL and can tell when a phone is on the tag.
+// =====================================================================
+const uint8_t NFC_I2C_ADDR = 0x53;          // user memory and dynamic registers
+const uint16_t NFC_REG_IT_STS = 0x2005;     // field events since last read; 0x2006 follows (bit 2 = field on)
+static bool nfcStarted = false;
+static bool nfcFound = false;
+static bool nfcSeenField = false;
+static uint8_t nfcReadFails = 0;
+static uint8_t nfcWriteFails = 0;
+static uint32_t nfcLastFieldMs = 0;
+static uint32_t nfcLastProbeMs = 0;
+static uint32_t nfcLastPollMs = 0;
+static uint32_t nfcNextWriteMs = 0;
+static String nfcTagUrl;       // what the tag holds, as far as we know
+static String nfcWantUrl;      // what it should hold; empty = leave it alone
+static String nfcCfgUrlSeen;   // last Settings URL acted on
+static const char* const NFC_URI_PREFIX[5] = { "", "http://www.", "https://www.", "http://", "https://" };
+
+static bool nfcRead(uint16_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(NFC_I2C_ADDR);
+  Wire.write(static_cast<uint8_t>(reg >> 8));
+  Wire.write(static_cast<uint8_t>(reg & 0xFF));
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(NFC_I2C_ADDR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = static_cast<uint8_t>(Wire.read());
+  return true;
+}
+
+// Write up to 28 bytes, then wait for the tag's EEPROM cycle (it NACKs until done).
+static bool nfcWriteChunk(uint16_t addr, const uint8_t* data, uint8_t n) {
+  Wire.beginTransmission(NFC_I2C_ADDR);
+  Wire.write(static_cast<uint8_t>(addr >> 8));
+  Wire.write(static_cast<uint8_t>(addr & 0xFF));
+  Wire.write(data, n);
+  if (Wire.endTransmission() != 0) return false;
+  const uint32_t t0 = millis();
+  while (millis() - t0 < 150) {
+    delay(2);
+    Wire.beginTransmission(NFC_I2C_ADDR);
+    if (Wire.endTransmission() == 0) return true;
+  }
+  return false;
+}
+
+// Where the NDEF message starts: after a 4- or 8-byte capability container.
+static int nfcMessageBase() {
+  uint8_t cc = 0;
+  if (!nfcRead(0, &cc, 1)) return -1;
+  if (cc == 0xE1) return 4;
+  if (cc == 0xE2) return 8;
+  return 0;   // blank or unknown: needs a container
+}
+
+static bool nfcReadUrl(String& out) {
+  out = "";
+  int base = nfcMessageBase();
+  if (base <= 0) return false;
+  uint8_t h[7];
+  if (!nfcRead(static_cast<uint16_t>(base), h, 7)) return false;
+  // TLV 0x03 <len>, then one short URI record: D1 01 <payload len> 'U' <prefix code> <text>
+  if (h[0] != 0x03 || h[2] != 0xD1 || h[3] != 0x01 || h[5] != 0x55 || h[4] < 1) return false;
+  int left = h[4] - 1;
+  if (left > static_cast<int>(NFC_MAX_URL)) return false;
+  if (h[6] < 5) out = NFC_URI_PREFIX[h[6]];
+  uint16_t addr = static_cast<uint16_t>(base + 7);
+  while (left > 0) {
+    uint8_t buf[32];
+    uint8_t n = left > 32 ? 32 : static_cast<uint8_t>(left);
+    if (!nfcRead(addr, buf, n)) { out = ""; return false; }
+    for (uint8_t i = 0; i < n; i++) out += static_cast<char>(buf[i]);
+    addr += n;
+    left -= n;
+  }
+  return true;
+}
+
+static bool nfcWriteUrl(const String& url) {
+  int base = nfcMessageBase();
+  if (base < 0) return false;
+  if (base == 0) {
+    // No container yet: declare a 512-byte NDEF area, valid on every ST25DV size.
+    const uint8_t cc[4] = { 0xE1, 0x40, 0x40, 0x00 };
+    if (!nfcWriteChunk(0, cc, 4)) return false;
+    base = 4;
+  }
+  // A bare "example.com/x" becomes https://; other schemes (tel:, mailto:) go as written.
+  uint8_t code = 0;
+  String rest = url;
+  for (uint8_t c : { 2, 1, 4, 3 }) {
+    if (url.startsWith(NFC_URI_PREFIX[c])) { code = c; rest = url.substring(strlen(NFC_URI_PREFIX[c])); break; }
+  }
+  if (code == 0 && url.indexOf(':') < 0) code = 4;
+  if (rest.length() > NFC_MAX_URL) rest = rest.substring(0, NFC_MAX_URL);
+  const int ulen = rest.length();
+  uint8_t msg[NFC_MAX_URL + 8];
+  int n = 0;
+  msg[n++] = 0x03;
+  msg[n++] = static_cast<uint8_t>(ulen + 5);
+  msg[n++] = 0xD1;
+  msg[n++] = 0x01;
+  msg[n++] = static_cast<uint8_t>(ulen + 1);
+  msg[n++] = 0x55;
+  msg[n++] = code;
+  memcpy(msg + n, rest.c_str(), ulen);
+  n += ulen;
+  msg[n++] = 0xFE;
+  for (int off = 0; off < n; off += 28) {
+    uint8_t len = (n - off) > 28 ? 28 : static_cast<uint8_t>(n - off);
+    if (!nfcWriteChunk(static_cast<uint16_t>(base + off), msg + off, len)) return false;
+  }
+  return true;
+}
+
+// Ask for a URL on the tag. The write happens in tickNfc and is skipped when
+// the tag already holds it, so calling this repeatedly costs nothing.
+static void nfcSetUrl(String url) {
+  url.trim();
+  if (url.length() == 0) return;
+  if (url.length() > NFC_MAX_URL) url = url.substring(0, NFC_MAX_URL);
+  if (url == nfcWantUrl) return;
+  nfcWantUrl = url;
+  nfcWriteFails = 0;
+  nfcNextWriteMs = millis();
+}
+
+static bool nfcPhonePresent() {
+  // A phone searching for tags pulses its field several times a second, so
+  // "an event in the last 600 ms" is the steady signal.
+  return nfcFound && nfcSeenField && (millis() - nfcLastFieldMs) < 600;
+}
+
+static void tickNfc() {
+  if (!config.nfcEnabled) {
+    if (nfcStarted) {
+      Wire.end();
+      nfcStarted = false;
+      nfcFound = false;
+      nfcSeenField = false;
+    }
+    return;
+  }
+  const uint32_t now = millis();
+  if (!nfcFound) {
+    if (nfcStarted && now - nfcLastProbeMs < 3000) return;
+    nfcLastProbeMs = now;
+    if (nfcStarted) Wire.end();
+    Wire.begin(NFC_SDA_PIN, NFC_SCL_PIN);
+    Wire.setTimeOut(20);
+    nfcStarted = true;
+    Wire.beginTransmission(NFC_I2C_ADDR);
+    if (Wire.endTransmission() != 0) return;
+    nfcFound = true;
+    nfcReadFails = 0;
+    nfcSeenField = false;
+    nfcReadUrl(nfcTagUrl);
+    uint8_t stale[2];
+    nfcRead(NFC_REG_IT_STS, stale, 2);   // reading clears old events
+    addLog(String("NFC tag found. URL: ") + (nfcTagUrl.length() ? nfcTagUrl : String("(none)")));
+    nfcCfgUrlSeen = "";
+    return;
+  }
+
+  if (config.nfcUrl != nfcCfgUrlSeen) {
+    nfcCfgUrlSeen = config.nfcUrl;
+    if (config.nfcUrl.length() > 0) nfcSetUrl(config.nfcUrl);
+  }
+  if (nfcWantUrl.length() > 0 && nfcWantUrl != nfcTagUrl && static_cast<int32_t>(now - nfcNextWriteMs) >= 0) {
+    if (nfcWriteUrl(nfcWantUrl)) {
+      nfcTagUrl = nfcWantUrl;
+      nfcWriteFails = 0;
+      addLog(String("NFC URL set: ") + nfcTagUrl);
+    } else if (++nfcWriteFails >= 5) {
+      addLog("NFC URL write failed 5 times; giving up on " + nfcWantUrl);
+      nfcWantUrl = nfcTagUrl;
+    } else {
+      // The tag refuses I2C while a phone is reading it: try again shortly.
+      nfcNextWriteMs = now + 700;
+    }
+    return;
+  }
+
+  if (now - nfcLastPollMs < 50) return;
+  nfcLastPollMs = now;
+  uint8_t v[2];
+  if (!nfcRead(NFC_REG_IT_STS, v, 2)) {
+    // Busy with a phone (it NACKs during RF traffic) or unplugged.
+    if (nfcSeenField && now - nfcLastFieldMs < 1000) nfcLastFieldMs = now;
+    if (++nfcReadFails >= 60) {
+      nfcFound = false;
+      nfcSeenField = false;
+      addLog("NFC tag stopped answering.");
+    }
+    return;
+  }
+  nfcReadFails = 0;
+  if ((v[0] & 0x18) || (v[1] & 0x04)) {
+    nfcLastFieldMs = now;
+    nfcSeenField = true;
+  }
+}
+
+// NFC tap triggers behave like a button held down while a phone is on the tag.
+static void tickNfcTriggers() {
+  if (!config.nfcEnabled) return;
+  const int8_t present = nfcPhonePresent() ? 1 : 0;
+  for (int i = 0; i < MAX_TRIGGERS; i++) {
+    const SensorConfig& s = config.sensors[i];
+    if (!s.enabled || s.source != SRC_NFC) continue;
+    if (dmxInGateState[i] < 0) { dmxInGateState[i] = present; continue; }   // arm without firing at boot
+    if (present == dmxInGateState[i]) continue;
+    dmxInGateState[i] = present;
+    if (!checkCondition(s)) continue;
+    addLog(String("NFC ") + s.name + (present ? ": phone on tag" : ": phone gone"));
+    for (int o = 0; o < s.outputCount; o++) {
+      const SensorConfig::OutputConfig& out = s.outputs[o];
+      const bool lookHold = out.target == OUT_TARGET_DMX_LOOK && out.outMode == OUT_FLOAT;
+      if (present) {
+        queueOrSendOutput(s, out, out.oscAddress, 1.0f);
+        lastBool[i][o] = 1;
+      } else if (out.sendMinOnRelease || lookHold) {
+        queueOrSendOutput(s, out, out.oscAddress, 0.0f);
+        lastBool[i][o] = 0;
+      }
+    }
+  }
+}
+
 // DMX-In trigger sources: fire outputs from received DMX channel values.
 // Level/range modes act like a fader (outputs follow the channel), threshold
 // mode acts like a button (fires on crossings, honoring Send-Off-on-release).
@@ -4938,8 +5874,17 @@ static void tickDmxInTriggers() {
       int hi = s.dmxInRangeMax;
       bool inverted = false;
       if (hi < lo) { int t = lo; lo = hi; hi = t; inverted = true; }
-      if (v < lo || v > hi) continue;
-      norm = (hi == lo) ? 1.0f : static_cast<float>(v - lo) / static_cast<float>(hi - lo);
+      // Clamp rather than ignore: a fader moved quickly past either end must
+      // land on the end value, not stay stuck on the last in-range reading.
+      int cv = (v < lo) ? lo : ((v > hi) ? hi : v);
+      // Movement that stays outside the range maps to the same end value:
+      // send it once, not on every DMX change.
+      int prev = dmxInLastValue[i];
+      if (prev >= 0) {
+        int prevCv = (prev < lo) ? lo : ((prev > hi) ? hi : prev);
+        if (prevCv == cv) { dmxInLastValue[i] = static_cast<int16_t>(v); continue; }
+      }
+      norm = (hi == lo) ? 1.0f : static_cast<float>(cv - lo) / static_cast<float>(hi - lo);
       if (inverted) norm = 1.0f - norm;
     } else {
       norm = static_cast<float>(v) / 255.0f;
@@ -5192,6 +6137,7 @@ static void handleSaveTriggers() {
         if (ms > 0) out.gpioPulseMs = ms;
       }
       out.gpioInvert = server.hasArg("s" + idx + "_o" + oidx + "_ginv");
+      if (server.arg("s" + idx + "_o" + oidx + "_gmode").toInt() == GPIO_OUT_LOW) out.gpioInvert = true;
       if (server.hasArg("s" + idx + "_o" + oidx + "_hm")) {
         int hm = server.arg("s" + idx + "_o" + oidx + "_hm").toInt();
         if (hm >= HTTPM_GET && hm <= HTTPM_POST) out.httpMethod = static_cast<HttpMethod>(hm);
@@ -5581,7 +6527,7 @@ static void handleSaveSettings() {
     }
   } else if (action.startsWith("dev_remove:")) {
     int idx = action.substring(11).toInt();
-    if (idx != 0) {
+    if (idx > 0 && idx < MAX_OSC_DEVICES) {
       for (int i = 0; i < config.oscDeviceCount; i++) {
         if (config.oscDeviceOrder[i] == idx) {
           for (int j = i; j < config.oscDeviceCount - 1; j++) {
@@ -5744,19 +6690,39 @@ static void handleExportConfig() {
   server.send(200, "application/json", payload);
 }
 
+static const size_t MAX_IMPORT_BYTES = 256 * 1024;
+static bool importAuthorized = false;
+static bool importTooLarge = false;
+
 static void handleImportUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
-    importPayload = "";
+    importPayload = String();
+    importTooLarge = false;
+    // Check here as well as in handleImportConfig: this callback runs first,
+    // and would otherwise buffer an unauthenticated upload into the heap.
+    importAuthorized = checkSameOrigin() &&
+                       (!isPasswordRequired() ||
+                        server.authenticate(config.username.c_str(), config.password.c_str()));
   } else if (upload.status == UPLOAD_FILE_WRITE) {
-    importPayload += String((const char*)upload.buf, upload.currentSize);
+    if (!importAuthorized || importTooLarge) return;
+    if (importPayload.length() + upload.currentSize > MAX_IMPORT_BYTES ||
+        !importPayload.concat((const char*)upload.buf, upload.currentSize)) {
+      importTooLarge = true;
+      importPayload = String();
+    }
   } else if (upload.status == UPLOAD_FILE_END) {
     // no-op
   }
 }
 
 static void handleImportConfig() {
-  if (!ensureAuthenticated()) return;
+  if (!ensureAuthenticated()) { importPayload = String(); return; }
+  if (importTooLarge) {
+    importTooLarge = false;
+    server.send(413, "text/plain", "Import failed: file too large or out of memory.");
+    return;
+  }
   if (importPayload.length() == 0) {
     server.send(400, "text/plain", "Import failed: no file content received.");
     return;
@@ -5764,6 +6730,7 @@ static void handleImportConfig() {
 
   DynamicJsonDocument doc(32768);
   DeserializationError err = deserializeJson(doc, importPayload);
+  importPayload = String();  // parsed (or failed): release the buffer either way
   if (err) {
     server.send(400, "text/plain", String("Import failed: invalid JSON (") + err.c_str() + ").");
     return;
@@ -5778,8 +6745,10 @@ static void handleImportConfig() {
   }
 
   saveConfig();
+  applySensorPinModes();
   setupEncoderCounters();
   applyTimeConfig();
+  configureUdpListener();
   mqttReconnectRequested = true;
 
   String msg = "<html><body><h3>Import complete</h3>";
@@ -5795,7 +6764,7 @@ static void handleImportConfig() {
   } else {
     msg += "<p>Config version not found in file.</p>";
   }
-  msg += "<p>Network settings and passwords are not imported.</p>";
+  msg += "<p>Hostname, network and security settings in the file were imported too; network changes take effect after a reboot.</p>";
   msg += "<p><a href='/settings'>Back to settings</a></p></body></html>";
   server.send(200, "text/html", msg);
   importPayload = "";
@@ -6307,7 +7276,9 @@ static void handleSendTestGpio() {
   }
   if (gmode < GPIO_OUT_HIGH || gmode > GPIO_OUT_PWM) gmode = GPIO_OUT_PULSE;
   if (gpms == 0) gpms = 100;
-  SensorConfig::OutputConfig out;
+  SensorConfig::OutputConfig out{};
+  out.outMin = 0.0f;
+  out.outMax = static_cast<float>(GPIO_PWM_MAX);
   out.gpioPin = gpin;
   if (gmode == GPIO_OUT_LOW) {
     out.gpioMode = GPIO_OUT_HIGH;
@@ -6390,6 +7361,7 @@ static void doFactoryReset(bool respond) {
   addLog("Factory reset requested. Clearing settings.");
   prefs.begin("osc", false);
   prefs.clear();
+  clearFixturesAndLooksStorage();
   prefs.end();
   if (respond) {
     server.send(200, "text/plain", "Factory reset. Rebooting...");
@@ -6549,6 +7521,23 @@ static void recordOtaResult(const String& msg) {
   prefs.end();
 }
 
+static bool otaServicesStopped = false;
+
+// The upload handler shuts down mDNS, the UDP listeners and MQTT to free heap.
+// A successful update reboots; a failed or aborted one must bring them back,
+// otherwise OSC-In and DMX-In stay dead until someone power-cycles the unit.
+static void restoreServicesAfterFailedOta() {
+  if (!otaServicesStopped) return;
+  otaServicesStopped = false;
+  oscListenPort = 0;
+  artnetListenActive = false;
+  sacnListenActive = false;
+  configureUdpListener();
+  startMdns();
+  mqttReconnectRequested = true;
+  addLog("OTA failed: network services restored.");
+}
+
 static void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
@@ -6570,9 +7559,11 @@ static void handleUpdateUpload() {
     artnetInUdp.stop();
     sacnInUdp.stop();
     mqttClient.disconnect();
+    otaServicesStopped = true;
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
       recordOtaResult(String("OTA begin failed: ") + Update.errorString());
       otaAuthorized = false;
+      restoreServicesAfterFailedOta();
     }
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     if (!otaAuthorized) return;
@@ -6580,6 +7571,8 @@ static void handleUpdateUpload() {
       recordOtaResult(String("OTA write failed at ") + String(upload.totalSize) + " bytes: " + Update.errorString() +
                       " (heap " + String(ESP.getFreeHeap()) + ", largest block " + String(ESP.getMaxAllocHeap()) + ")");
       otaAuthorized = false;
+      Update.abort();
+      restoreServicesAfterFailedOta();
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (!otaAuthorized) return;
@@ -6587,10 +7580,12 @@ static void handleUpdateUpload() {
       recordOtaResult(String("OTA complete: ") + String(upload.totalSize) + " bytes written, rebooting");
     } else {
       recordOtaResult(String("OTA end failed after ") + String(upload.totalSize) + " bytes: " + Update.errorString());
+      restoreServicesAfterFailedOta();
     }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
     recordOtaResult(String("OTA aborted by client/connection at ") + String(upload.totalSize) + " bytes");
+    restoreServicesAfterFailedOta();
   }
 }
 
@@ -6796,6 +7791,8 @@ static void applySensorFromJson(int idx, JsonObject so) {
       if (oo.containsKey("gpioMode")) out.gpioMode = static_cast<GpioOutMode>(oo["gpioMode"].as<int>());
       if (oo.containsKey("gpioPulseMs")) out.gpioPulseMs = oo["gpioPulseMs"];
       if (oo.containsKey("gpioInvert")) out.gpioInvert = oo["gpioInvert"];
+          if (out.gpioMode == GPIO_OUT_LOW) { out.gpioMode = GPIO_OUT_HIGH; out.gpioInvert = true; }
+          else if (out.gpioMode < GPIO_OUT_HIGH || out.gpioMode > GPIO_OUT_PWM) out.gpioMode = GPIO_OUT_HIGH;
       if (oo.containsKey("httpMethod")) out.httpMethod = static_cast<HttpMethod>(oo["httpMethod"].as<int>());
       if (oo.containsKey("httpUrl")) out.httpUrl = String(oo["httpUrl"].as<const char*>());
       if (oo.containsKey("httpBody")) out.httpBody = String(oo["httpBody"].as<const char*>());
@@ -6842,7 +7839,7 @@ static void applySensorFromJson(int idx, JsonObject so) {
   if (!isAllowedDigitalPin(s.encSwPin)) s.encSwPin = 33;
   if (!isAllowedDigitalPin(s.hcTrigPin)) s.hcTrigPin = 13;
   if (!isAllowedDigitalPin(s.hcEchoPin)) s.hcEchoPin = 16;
-  if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX) s.source = SRC_SENSORS;
+  if (s.source != SRC_TIME && s.source != SRC_OSC && s.source != SRC_DMX && s.source != SRC_NFC) s.source = SRC_SENSORS;
   if (s.oscInAddress.length() == 0) s.oscInAddress = "/trigger/*";
   if (s.oscInArgType > OSC_IN_ARG_STRING) s.oscInArgType = OSC_IN_ARG_ANY;
   if (s.oscInMatchMode > OSC_IN_MATCH_RANGE) s.oscInMatchMode = OSC_IN_MATCH_ANY;
@@ -6890,6 +7887,93 @@ static void handleApiPostConfig() {
   apiJson(200, "{\"ok\":true}");
 }
 
+// GET /api/dmx — fixtures and looks
+static void handleApiGetDmx() {
+  if (!ensureAuthenticated()) return;
+  DynamicJsonDocument doc(16384);
+  JsonObject root = doc.to<JsonObject>();
+  root["maxFixtures"] = MAX_FIXTURES;
+  root["maxLooks"] = MAX_LOOKS;
+  fixturesLooksToJson(root);
+  String out;
+  serializeJson(doc, out);
+  apiJson(200, out);
+}
+
+// POST /api/dmx/fixtures — {"fixtures":[{i,name,type,universe,address,count},...]} replaces the patch
+static void handleApiPostDmxFixtures() {
+  if (!ensureAuthenticated()) return;
+  DynamicJsonDocument doc(4096);
+  if (deserializeJson(doc, server.arg("plain")) != DeserializationError::Ok) { apiError(400, "Invalid JSON"); return; }
+  JsonArray fxs = doc["fixtures"].as<JsonArray>();
+  if (fxs.isNull()) { apiError(400, "Missing fixtures array"); return; }
+  fixturesFromJson(fxs);
+  saveFixtures();
+  // A slot that no longer holds a fixture must not keep old look settings,
+  // or the next fixture patched into that slot would inherit them.
+  for (int i = 0; dmxLooks != nullptr && i < MAX_LOOKS; i++) {
+    if (!dmxLooks[i].used) continue;
+    bool changed = false;
+    for (int f = 0; f < MAX_FIXTURES; f++) {
+      if (dmxFixtures[f].used || dmxLooks[i].e[f].mode == 0) continue;
+      memset(&dmxLooks[i].e[f], 0, sizeof(DmxLookEntry));
+      changed = true;
+    }
+    if (changed) saveLook(i);
+  }
+  handleApiGetDmx();
+}
+
+// POST /api/dmx/output — {"p":protocol,"d":dest,"dev":device}: where looks are sent by default
+static void handleApiPostDmxOutput() {
+  if (!ensureAuthenticated()) return;
+  DynamicJsonDocument doc(256);
+  if (deserializeJson(doc, server.arg("plain")) != DeserializationError::Ok) { apiError(400, "Invalid JSON"); return; }
+  lookOutFromJson(doc.as<JsonObject>());
+  saveLookOut();
+  handleApiGetDmx();
+}
+
+// POST /api/dmx/look — save, delete or preview one look.
+//   {"i":0,"name":"Warm","e":[[fixture,mode,r,g,b,w,dim],...]}            save
+//   {"i":0,"delete":true}                                                   delete
+//   {"preview":true,"e":[...],"p":protocol,"d":dest,"dev":device,"fade":ms} output without saving
+static void handleApiPostDmxLook() {
+  if (!ensureAuthenticated()) return;
+  DynamicJsonDocument doc(4096);
+  if (deserializeJson(doc, server.arg("plain")) != DeserializationError::Ok) { apiError(400, "Invalid JSON"); return; }
+  if (doc["preview"] | false) {
+    DmxLook previewLook;
+    memset(&previewLook, 0, sizeof(previewLook));
+    previewLook.used = 1;
+    lookEntriesFromJson(doc["e"].as<JsonArray>(), previewLook);
+    uint8_t proto = sanitizeDmxProtocol(doc["p"] | static_cast<int>(dmxLookOut.proto));
+    uint8_t dest = (doc["d"] | static_cast<int>(dmxLookOut.dest)) == DMX_DEST_UNICAST ? DMX_DEST_UNICAST : DMX_DEST_AUTO;
+    int dev = doc["dev"] | static_cast<int>(dmxLookOut.device);
+    if (dev < 0 || dev >= MAX_OSC_DEVICES) dev = 0;
+    uint32_t fadeMs = sanitizeDmxFadeMs(doc["fade"] | 0);
+    if (proto == DMX_PROTO_ARTNET && !config.artnetEnabled) { apiError(400, "Art-Net output is disabled in Settings > Protocols"); return; }
+    if (proto == DMX_PROTO_SACN && !config.sacnEnabled) { apiError(400, "sACN output is disabled in Settings > Protocols"); return; }
+    bool ok = outputLook(previewLook, proto, dest, static_cast<uint8_t>(dev), 1.0f, fadeMs);
+    apiJson(200, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    return;
+  }
+  int i = doc["i"] | -1;
+  if (i < 0 || i >= MAX_LOOKS) { apiError(400, "Invalid look index"); return; }
+  if (dmxLooks == nullptr) { apiError(500, "Looks unavailable (out of memory)"); return; }
+  DmxLook& lk = dmxLooks[i];
+  if (doc["delete"] | false) {
+    memset(&lk, 0, sizeof(lk));
+  } else {
+    memset(&lk, 0, sizeof(lk));
+    lk.used = 1;
+    strlcpy(lk.name, doc["name"] | "", FIXTURE_NAME_LEN);
+    lookEntriesFromJson(doc["e"].as<JsonArray>(), lk);
+  }
+  saveLook(i);
+  handleApiGetDmx();
+}
+
 // GET /api/status
 static void handleApiGetStatus() {
   apiCors();
@@ -6899,6 +7983,12 @@ static void handleApiGetStatus() {
   doc["hostname"] = config.hostname;
   doc["uptime"] = millis() / 1000;
   doc["apMode"] = wifiApMode;
+  doc["storageFull"] = configStorageFull;
+  doc["storageLow"] = configStorageLow;
+  doc["storageFree"] = configStorageFreeEntries;
+  doc["nfcFound"] = nfcFound;
+  doc["nfcPresent"] = nfcPhonePresent();
+  doc["nfcTagUrl"] = nfcTagUrl;
   doc["netMode"] = static_cast<int>(config.netMode);
   doc["time"] = formatTimeLocal();
   doc["date"] = formatDateLocal();
@@ -6930,7 +8020,8 @@ static void handleApiGetLive() {
     for (int o = 0; o < s.outputCount && o < MAX_OUTPUTS_PER_TRIGGER; o++) {
       if (o == 0) {
         t["lastInt"] = lastInt[idx][o];
-        t["lastFloat"] = serialized(String(lastFloat[idx][o], 3));
+        if (isnan(lastFloat[idx][o])) t["lastFloat"] = nullptr;
+        else t["lastFloat"] = serialized(String(lastFloat[idx][o], 3));
         t["lastBool"] = lastBool[idx][o];
       }
     }
@@ -6944,6 +8035,7 @@ static void handleApiGetLive() {
          s.type == SENSOR_BUTTON_LONG)) {
       t["raw"] = readDigitalActive(s);
     }
+    if (s.source == SRC_NFC) t["raw"] = nfcPhonePresent();
   }
   JsonObject vars = doc.createNestedObject("vars");
   for (int i = 0; i < globalVarCount; i++) {
@@ -6976,8 +8068,39 @@ static void handleApiPostTrigger() {
   if (body.length() == 0) { apiError(400, "Empty body"); return; }
   DynamicJsonDocument doc(8192);
   if (deserializeJson(doc, body) != DeserializationError::Ok) { apiError(400, "Invalid JSON"); return; }
+  // Remember which GPIO pins this trigger was driving before the edit.
+  int oldGpioPins[MAX_OUTPUTS_PER_TRIGGER];
+  int oldGpioCount = 0;
+  {
+    const SensorConfig& before = config.sensors[n];
+    for (int o = 0; o < before.outputCount && o < MAX_OUTPUTS_PER_TRIGGER; o++) {
+      if (before.outputs[o].target == OUT_TARGET_GPIO) oldGpioPins[oldGpioCount++] = before.outputs[o].gpioPin;
+    }
+  }
   applySensorFromJson(n, doc.as<JsonObject>());
   saveConfig();
+  clearPendingOutputs(n);
+  // Re-arm edge detection for this trigger without firing it.
+  lastLevel[n] = -1;
+  dmxInGateState[n] = -1;
+  // Release pins this trigger no longer drives, otherwise a relay moved to
+  // another pin stays latched on the old one until reboot.
+  for (int k = 0; k < oldGpioCount; k++) {
+    int pin = oldGpioPins[k];
+    if (!isAllowedGpioOutputPin(pin) || isReservedPin(pin)) continue;
+    bool stillUsed = false;
+    for (int t = 0; t < MAX_TRIGGERS && !stillUsed; t++) {
+      const SensorConfig& other = config.sensors[t];
+      if (!other.enabled) continue;
+      for (int o = 0; o < other.outputCount && o < MAX_OUTPUTS_PER_TRIGGER; o++) {
+        if (other.outputs[o].target == OUT_TARGET_GPIO && other.outputs[o].gpioPin == pin) { stillUsed = true; break; }
+      }
+    }
+    if (stillUsed) continue;
+    if (gpioPwmChannelByPin[pin] >= 0) { ledcDetachPin(pin); gpioPwmChannelByPin[pin] = -1; }
+    gpioPulseUntilByPin[pin] = 0;
+    pinMode(pin, INPUT);
+  }
   applySensorPinModes();
   setupEncoderCounters();
   // Echo back what was saved so the UI can confirm
@@ -7005,6 +8128,7 @@ static void handleApiDeleteTrigger() {
   memcpy(config.triggerOrder, newOrder, newCount);
   clearSensorKeys(n);
   saveConfig();
+  clearPendingOutputs(n);
   apiJson(200, "{\"ok\":true}");
 }
 
@@ -7034,13 +8158,25 @@ static void handleApiReorderTriggers() {
   if (deserializeJson(doc, body) != DeserializationError::Ok) { apiError(400, "Invalid JSON"); return; }
   JsonArray arr = doc["order"].as<JsonArray>();
   if (arr.isNull()) { apiError(400, "Missing order array"); return; }
+  // Accept only a permutation of the current order. Duplicates or missing
+  // entries would leave triggers running but invisible, and "add" could then
+  // overwrite a live trigger's slot.
+  bool inCurrent[MAX_TRIGGERS] = {};
+  bool seen[MAX_TRIGGERS] = {};
+  for (int i = 0; i < config.triggerCount && i < MAX_TRIGGERS; i++) {
+    if (config.triggerOrder[i] < MAX_TRIGGERS) inCurrent[config.triggerOrder[i]] = true;
+  }
+  uint8_t newOrder[MAX_TRIGGERS];
   uint8_t newCount = 0;
+  bool valid = true;
   for (JsonVariant v : arr) {
     int idx = v.as<int>();
-    if (idx >= 0 && idx < MAX_TRIGGERS && newCount < MAX_TRIGGERS)
-      config.triggerOrder[newCount++] = static_cast<uint8_t>(idx);
+    if (idx < 0 || idx >= MAX_TRIGGERS || !inCurrent[idx] || seen[idx]) { valid = false; break; }
+    seen[idx] = true;
+    newOrder[newCount++] = static_cast<uint8_t>(idx);
   }
-  config.triggerCount = newCount;
+  if (!valid || newCount != config.triggerCount) { apiError(400, "Order must list each trigger exactly once"); return; }
+  for (int i = 0; i < newCount; i++) config.triggerOrder[i] = newOrder[i];
   saveConfig();
   apiJson(200, "{\"ok\":true}");
 }
@@ -7112,6 +8248,9 @@ static void handleApiPinProbe() {
   if (!ensureAuthenticated()) return;
   int pin = server.hasArg("pin") ? server.arg("pin").toInt() : -1;
   if (pin < 0 || pin > 39) { apiError(400, "pin 0-39 required"); return; }
+  // Only probe pins that are valid trigger inputs. Reconfiguring the SPI-flash
+  // pins (6-11) or strapping/reserved pins crashes or destabilises the chip.
+  if (!isAllowedDigitalPin(pin) || isReservedPin(pin)) { apiError(400, "pin not available for probing"); return; }
   String mode = server.hasArg("mode") ? server.arg("mode") : "down";
   if (mode == "up") pinMode(pin, INPUT_PULLUP);
   else if (mode == "float") pinMode(pin, INPUT);
@@ -7268,6 +8407,7 @@ void setup() {
   Serial.println(FIRMWARE_VERSION);
   addLog(String("Booted StageMod firmware v") + FIRMWARE_VERSION);
   loadConfig();
+  loadFixturesAndLooks();
   configureMqttClient();
   resetRuntimeState(true);
   size_t dmxInBytes = static_cast<size_t>(MAX_DMX_PRESET_UNIVERSE) * 512;
@@ -7353,22 +8493,26 @@ void setup() {
   server.on("/api/triggers/reorder", HTTP_POST,    handleApiReorderTriggers);
   server.on("/api/devices/add",      HTTP_POST,    handleApiAddDevice);
   server.on("/api/devices/remove",   HTTP_POST,    handleApiRemoveDevice);
+  server.on("/api/dmx",              HTTP_GET,     handleApiGetDmx);
+  server.on("/api/dmx/fixtures",     HTTP_POST,    handleApiPostDmxFixtures);
+  server.on("/api/dmx/look",         HTTP_POST,    handleApiPostDmxLook);
+  server.on("/api/dmx/output",       HTTP_POST,    handleApiPostDmxOutput);
   server.on("/api/vars",             HTTP_GET,     []() {
     apiCors();
     String json = "[";
     for (int i = 0; i < globalVarCount; i++) {
       if (i > 0) json += ",";
-      json += "{\"name\":\"" + jsonEscape(globalVars[i].name) + "\",\"value\":" + String(globalVars[i].value, 3) + "}";
+      json += "{\"name\":\"" + jsonEscape(globalVars[i].name) + "\",\"value\":" + (isfinite(globalVars[i].value) ? String(globalVars[i].value, 3) : String("null")) + "}";
     }
     json += "]";
     apiJson(200, json);
   });
 
   // Captive portal detection — serve setup form directly
-  server.on("/generate_204", HTTP_GET, []() { serveSetupPage(); });
-  server.on("/hotspot-detect.html", HTTP_GET, []() { serveSetupPage(); });
-  server.on("/fwlink", HTTP_GET, []() { serveSetupPage(); });
-  server.on("/ncsi.txt", HTTP_GET, []() { serveSetupPage(); });
+  server.on("/generate_204", HTTP_GET, []() { if (wifiApMode) serveSetupPage(); else server.send(404, "text/plain", "Not found"); });
+  server.on("/hotspot-detect.html", HTTP_GET, []() { if (wifiApMode) serveSetupPage(); else server.send(404, "text/plain", "Not found"); });
+  server.on("/fwlink", HTTP_GET, []() { if (wifiApMode) serveSetupPage(); else server.send(404, "text/plain", "Not found"); });
+  server.on("/ncsi.txt", HTTP_GET, []() { if (wifiApMode) serveSetupPage(); else server.send(404, "text/plain", "Not found"); });
   server.on("/favicon.ico", HTTP_GET, []() { server.send(204); });
   server.onNotFound([]() {
     String uri = server.uri();
@@ -7421,6 +8565,8 @@ void loop() {
   processOscInput();
   processDmxInput();
   tickDmxInTriggers();
+  tickNfc();
+  tickNfcTriggers();
 
   for (int i = 0; i < MAX_TRIGGERS; i++) {
     SensorConfig& s = config.sensors[i];
@@ -7429,7 +8575,7 @@ void loop() {
       handleTimeTrigger(i, s);
       continue;
     }
-    if (s.source == SRC_OSC || s.source == SRC_DMX) continue;
+    if (s.source == SRC_OSC || s.source == SRC_DMX || s.source == SRC_NFC) continue;
     if (hasPinConflict(i)) continue;
 
     float norm = 0.0f;
@@ -7666,17 +8812,26 @@ void loop() {
     }
 
     if ((s.type == SENSOR_BUTTON || s.type == SENSOR_GPIO || s.type == SENSOR_PIR) && s.cooldownEnabled) {
+      // Set when a press got through the cooldown, so that exactly that press
+      // also gets its release dispatched (off message, relay low). Without it a
+      // PIR or button with cooldown latched its outputs on forever.
+      static bool cooldownReleasePending[MAX_TRIGGERS] = {};
       bool pressed = (norm >= 0.5f);
       bool rising = pressed && (prevLevel <= 0);
-      if (!rising) {
+      bool falling = !pressed && (prevLevel > 0);
+      if (rising) {
+        unsigned long now = millis();
+        if (now - lastButtonTriggerMs[i] < s.cooldownMs) {
+          continue;
+        }
+        lastButtonTriggerMs[i] = now;
+        cooldownTriggered = true;
+        cooldownReleasePending[i] = true;
+      } else if (falling && cooldownReleasePending[i]) {
+        cooldownReleasePending[i] = false;
+      } else {
         continue;
       }
-      unsigned long now = millis();
-      if (now - lastButtonTriggerMs[i] < s.cooldownMs) {
-        continue;
-      }
-      lastButtonTriggerMs[i] = now;
-      cooldownTriggered = true;
     }
 
     if (cooldownTriggered) {
@@ -7733,6 +8888,20 @@ void loop() {
       // honored Prewait — sensor triggers bypassed the queue entirely.)
       const bool deferSend = out.delayMs > 0;
       auto deferEmit = [&](float sendNorm) { queueOrSendOutput(s, out, outAddress, sendNorm); };
+
+      if (out.target == OUT_TARGET_NFC_URL) {
+        // Fire once when the trigger turns on (same tracking as Set Variable).
+        int8_t state = (norm >= 0.5f) ? 1 : 0;
+        if (lastBool[i][o] == -1 && state == 0) { lastBool[i][o] = 0; continue; }
+        if (state != lastBool[i][o]) {
+          lastBool[i][o] = state;
+          if (state == 1) {
+            if (deferSend) deferEmit(1.0f);
+            else sendOutputNow(s, out, outAddress, 1.0f);
+          }
+        }
+        continue;
+      }
 
       if (out.target == OUT_TARGET_SET_VAR) {
         // Set the variable when the trigger turns ON. Tracked via lastBool so
@@ -7965,6 +9134,25 @@ void loop() {
         continue;
       }
 
+      if (out.target == OUT_TARGET_DMX_LOOK) {
+        if (s.type == SENSOR_ANALOG || s.type == SENSOR_HCSR04) {
+          // A fader or distance sensor is the look's master intensity.
+          if (isnan(lastFloat[i][o]) || fabsf(norm - lastFloat[i][o]) > 0.004f) {
+            lastFloat[i][o] = norm;
+            triggerDmxLook(out, norm, true);
+          }
+          continue;
+        }
+        bool rising = (norm >= 0.5f) && (prevLevel <= 0);
+        bool falling = (norm < 0.5f) && (prevLevel > 0) && out.outMode == OUT_FLOAT;   // OUT_FLOAT == LOOK_HOLD
+        if (!rising && !falling) {
+          continue;
+        }
+        if (deferSend) deferEmit(rising ? 1.0f : 0.0f);
+        else fireDmxLook(i, o, out, rising);
+        continue;
+      }
+
       IPAddress outIp;
       uint16_t outPort;
       if (!getOscTarget(out.device, outIp, outPort)) {
@@ -8103,6 +9291,7 @@ void loop() {
     mqttClient.disconnect();
     configureMqttClient();
     mqttLastConnectAttemptMs = 0;
+    mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
   }
   if (config.mqttEnabled && isValidIp(getLocalIp())) {
     ensureMqttConnected();
