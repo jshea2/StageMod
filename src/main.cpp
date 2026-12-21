@@ -45,7 +45,7 @@ const IPAddress DEFAULT_DNS2(8, 8, 8, 8);
 const char* DEFAULT_WIFI_SSID = "";
 const char* DEFAULT_WIFI_PASS = "";
 const char* DEFAULT_USERNAME = "admin";
-const char* FIRMWARE_VERSION = "0.18.0";
+const char* FIRMWARE_VERSION = "0.18.1";
 const char* DEFAULT_NTP_SERVER = "pool.ntp.org";
 const uint8_t DEFAULT_TIME_MODE = 0; // 0 = NTP, 1 = Manual
 const char* DEFAULT_TIMEZONE = "PST8PDT,M3.2.0/2,M11.1.0/2";
@@ -5049,8 +5049,11 @@ static void sendOutputNow(const SensorConfig& sensor, const SensorConfig::Output
   }
   if (out.target == OUT_TARGET_NFC_URL) {
     if (norm >= 0.5f) {
-      if (config.nfcEnabled) nfcSetUrl(out.httpUrl);
-      else addLog("Set NFC URL skipped: NFC is off in Settings.");
+      // An action with no link, or still holding the HTTP action's
+      // "http://{IP}:{Port}/" placeholder, must not wipe the tag.
+      if (!config.nfcEnabled) addLog("Set NFC URL skipped: NFC is off in Settings.");
+      else if (out.httpUrl.length() == 0 || out.httpUrl.indexOf('{') >= 0) addLog("Set NFC URL skipped: the action has no link.");
+      else nfcSetUrl(out.httpUrl);
     }
     return;
   }

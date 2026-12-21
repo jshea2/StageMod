@@ -1,6 +1,6 @@
 {
   "name": "StageMod",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "home_assistant_domain": "",
   "new_install_prompt_erase": true,
   "builds": [

@@ -1290,7 +1290,7 @@ function buildOutputCard(idx,oi,o,s){
     if(dd===1)adv+=`<label><span>Device</span><select data-of="device">${deviceOpts(o.device)}</select></label>`;
     if(dd!==2)advOpenNow=true;
   }else if(o.target===TARGETS.NFC_URL){
-    h+=`<label class="full"><span>URL</span><input type="text" data-of="httpUrl" maxlength="200" value="${esc(o.httpUrl||'')}" placeholder="https://example.com/page"></label>
+    h+=`<label class="full"><span>URL</span><input type="text" data-of="httpUrl" maxlength="200" value="${esc(String(o.httpUrl||'').includes('{')?'':(o.httpUrl||''))}" placeholder="https://example.com/page"></label>
       <label class="full"><div class="hint">Phones that tap the tag after this will open this link. The link set in Settings comes back when StageMod restarts.${(C.config||{}).nfcEnabled?'':' NFC is switched off in Settings, Protocols.'}</div></label>`;
   }else if(o.target===TARGETS.SET_VAR){
     h+=`<label><span>Variable Name</span><input type="text" data-of="setVarName" value="${esc(o.setVarName||'')}" placeholder="e.g. armed"></label>
@@ -1485,7 +1485,7 @@ function outTitle(o){
     case TARGETS.DMX_PRESET:return 'run DMX preset '+(o.dmxPreset||1);
     case TARGETS.DMX_LOOK:return 'fade to look "'+lookName(o.dmxPreset||1)+'"';
     case TARGETS.SET_VAR:return 'set variable '+(o.setVarName||'');
-    case TARGETS.NFC_URL:return 'set the NFC link to '+(o.httpUrl||'(no URL)');
+    case TARGETS.NFC_URL:return 'set the NFC link to '+(o.httpUrl&&!o.httpUrl.includes('{')?o.httpUrl:'(no link yet)');
     case TARGETS.REBOOT:return 'reboot';
     case TARGETS.RESET_CD:return 'reset cooldowns';
     default:return targetNames[o.target]||'';
